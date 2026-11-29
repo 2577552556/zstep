@@ -7,10 +7,13 @@
 - **对称对齐条件**：`--max-model-len 32768`、`max_seqs = 128`、`gpu_memory_utilization = 0.95`；无缓存对比轮次统一启用 `--no-enable-prefix-caching`，消除跨请求前缀命中干扰
 - **评测客户端**：官方 `vllm bench serve`（`--backend openai-chat --endpoint /v1/chat/completions --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,99 --goodput ttft:2000 tpot:50`）
 - **原始结构化数据归档**：[`docs/benchmarks/vllm_bench_serve_6000d_dsv41_tp8_20261129.json`](benchmarks/vllm_bench_serve_6000d_dsv41_tp8_20261129.json)
+- **四宫格矢量对比图**：[`docs/benchmarks/vllm_bench_serve_6000d_dsv41_tp8_20261129.svg`](benchmarks/vllm_bench_serve_6000d_dsv41_tp8_20261129.svg)
 
 ---
 
 ## 1. 核心结论速览（62 组测试，`1,630+` 请求 100% 零失败收敛）
+
+![zstep vs vLLM 0.31.0 — vllm bench serve 四宫格对比图](benchmarks/vllm_bench_serve_6000d_dsv41_tp8_20261129.svg)
 
 | 评测维度 | `vLLM 0.31.0` 基线 | `zstep` (`main` 非投机) | `zstep + DSpark (K=5)` | 相对收益 (`zstep` vs `vLLM`) |
 | :--- | :---: | :---: | :---: | :---: |
