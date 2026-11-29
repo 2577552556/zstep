@@ -32,8 +32,28 @@ IPC_REGION_HEADER_BYTES: int = 524288  # 256 KiB ready + 256 KiB done flags (64B
 TOP2_HEADER_BYTES: int = 8192
 
 _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
+_KERNELS_DIR = _CSRC_DIR / "kernels"
+_KERNEL_SOURCE_FILES: tuple[str, ...] = (
+    "00_common.cuh",
+    "10_icn_collectives.cu",
+    "20_norm_mhc_rope.cu",
+    "30_moe_engram_attn.cu",
+    "40_gen4_ozaki_dspark.cu",
+    "50_launchers.cu",
+)
+
+
+def load_sail_cuda_sources() -> str:
+    """Assemble the ordered SAIL CUDA kernel domain files into one translation unit."""
+    parts: list[str] = []
+    for fname in _KERNEL_SOURCE_FILES:
+        path = _KERNELS_DIR / fname
+        parts.append(f'#line 1 "{fname}"\n{path.read_text(encoding="utf-8")}')
+    return "\n".join(parts)
+
+
 _CPP_SOURCE: str = (_CSRC_DIR / "sail_ops.cpp").read_text(encoding="utf-8")
-_CUDA_SOURCE: str = (_CSRC_DIR / "sail_ops_kernels.cu").read_text(encoding="utf-8")
+_CUDA_SOURCE: str = load_sail_cuda_sources()
 
 _SAIL_EXT = None
 
