@@ -279,7 +279,9 @@
 
 ### 4.5 官方 `vllm bench serve` 标准在线全矩阵对标（`ShareGPT` / Poisson / 多场景 / Goodput，`main @ 8e6832e`）
 
-基于合并 SM120 寄存器回收 / MLA `kv_rope` 预取与正交调度重构后的 `main`（`8e6832e`），在平台 B（`8 × RTX 6000D`, `TP=8`）上使用官方 **`vllm bench serve`**（`--backend openai-chat --endpoint /v1/chat/completions --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,99 --goodput ttft:2000 tpot:50`）对 `DeepSeek-V4.1-Flash-1017`（`--max-model-len 32768 --max-seqs 128 --gpu-memory-utilization 0.95`）与同条件 `vLLM 0.31.0` 执行了 62 组在线对标（全量 P50/P90/P99 明细见 **[`16-vllm-bench-serve-dsv41-6000d-benchmark.md`](16-vllm-bench-serve-dsv41-6000d-benchmark.md)**，原始 JSON 归档于 **[`benchmarks/vllm_bench_serve_6000d_dsv41_tp8_20261129.json`](benchmarks/vllm_bench_serve_6000d_dsv41_tp8_20261129.json)**）：
+基于合并 SM120 寄存器回收 / MLA `kv_rope` 预取与正交调度重构后的 `main`（`8e6832e`），在平台 B（`8 × RTX 6000D`, `TP=8`）上使用官方 **`vllm bench serve`**（`--backend openai-chat --endpoint /v1/chat/completions --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,99 --goodput ttft:2000 tpot:50`）对 `DeepSeek-V4.1-Flash-1017`（`--max-model-len 32768 --max-seqs 128 --gpu-memory-utilization 0.95`）与同条件 `vLLM 0.31.0` 执行了 62 组在线对标（全量 P50/P90/P99 明细见 **[`16-vllm-bench-serve-dsv41-6000d-benchmark.md`](16-vllm-bench-serve-dsv41-6000d-benchmark.md)**，原始 JSON 与矢量图表归档于 **[`benchmarks/vllm_bench_serve_6000d_dsv41_tp8_20261129.json`](benchmarks/vllm_bench_serve_6000d_dsv41_tp8_20261129.json)** / **[`vllm_bench_serve_6000d_dsv41_tp8_20261129.svg`](benchmarks/vllm_bench_serve_6000d_dsv41_tp8_20261129.svg)**）：
+
+![zstep vs vLLM 0.31.0 — vllm bench serve 四宫格对比图](benchmarks/vllm_bench_serve_6000d_dsv41_tp8_20261129.svg)
 
 #### （a）`ShareGPT` 真实对话并发扫描（`c = 1..128`, `--no-enable-prefix-caching`, SLO: `TTFT <= 2000ms & TPOT <= 50ms`）
 
