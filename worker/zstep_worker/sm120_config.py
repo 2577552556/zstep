@@ -38,6 +38,7 @@ _SM120_POLICY_ENV_MAP: dict[str, str] = {
     "mega_gate_enable_pdl": "ZSTEP_MEGA_GATE_ENABLE_PDL",
     "enable_sm120_mhc_overlap": "ZSTEP_ENABLE_SM120_MHC_OVERLAP",
     "enable_sm120_fuse_mhc_ar": "ZSTEP_ENABLE_SM120_FUSE_MHC_AR",
+    "enable_sm120_mla_rope_prefetch": "ZSTEP_ENABLE_SM120_MLA_ROPE_PREFETCH",
     "prefill_tbo_min_tokens": "ZSTEP_PREFILL_TBO_MIN_TOKENS",
     "prefill_tbo_min_ctx": "ZSTEP_PREFILL_TBO_MIN_CTX",
     "prefill_tbo_ar_blocks": "ZSTEP_PREFILL_TBO_AR_BLOCKS",
@@ -98,6 +99,7 @@ class Sm120RuntimeConfig:
     mega_gate_enable_pdl: bool = False
     enable_sm120_mhc_overlap: bool = True
     enable_sm120_fuse_mhc_ar: bool = True
+    enable_sm120_mla_rope_prefetch: bool = True
     prefill_tbo_min_tokens: int = 6144
     explicit_prefill_tbo_min_tokens: bool = False
     prefill_tbo_min_ctx: int = 0
@@ -203,6 +205,9 @@ class Sm120RuntimeConfig:
             ),
             enable_sm120_fuse_mhc_ar=_flag(
                 "ZSTEP_ENABLE_SM120_FUSE_MHC_AR", default=True, environ=env
+            ),
+            enable_sm120_mla_rope_prefetch=_flag(
+                "ZSTEP_ENABLE_SM120_MLA_ROPE_PREFETCH", default=True, environ=env
             ),
             prefill_tbo_min_tokens=prefill_tbo_min_tokens,
             explicit_prefill_tbo_min_tokens=explicit_prefill_tbo_min_tokens,

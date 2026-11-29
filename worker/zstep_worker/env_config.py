@@ -158,6 +158,7 @@ class WorkerRuntimeConfig:
     mega_gate_enable_pdl: bool = False
     enable_sm120_mhc_overlap: bool = True
     enable_sm120_fuse_mhc_ar: bool = True
+    enable_sm120_mla_rope_prefetch: bool = True
     prefill_tbo_min_tokens: int = 6144
     explicit_prefill_tbo_min_tokens: bool = False
     prefill_tbo_min_ctx: int = 0
@@ -373,6 +374,7 @@ class WorkerRuntimeConfig:
             mega_gate_enable_pdl=sm120.mega_gate_enable_pdl,
             enable_sm120_mhc_overlap=sm120.enable_sm120_mhc_overlap,
             enable_sm120_fuse_mhc_ar=sm120.enable_sm120_fuse_mhc_ar,
+            enable_sm120_mla_rope_prefetch=sm120.enable_sm120_mla_rope_prefetch,
             prefill_tbo_min_tokens=sm120.prefill_tbo_min_tokens,
             explicit_prefill_tbo_min_tokens=sm120.explicit_prefill_tbo_min_tokens,
             prefill_tbo_min_ctx=sm120.prefill_tbo_min_ctx,
@@ -430,6 +432,7 @@ class WorkerRuntimeConfig:
             mega_gate_enable_pdl=self.mega_gate_enable_pdl,
             enable_sm120_mhc_overlap=self.enable_sm120_mhc_overlap,
             enable_sm120_fuse_mhc_ar=self.enable_sm120_fuse_mhc_ar,
+            enable_sm120_mla_rope_prefetch=self.enable_sm120_mla_rope_prefetch,
             prefill_tbo_min_tokens=self.prefill_tbo_min_tokens,
             explicit_prefill_tbo_min_tokens=self.explicit_prefill_tbo_min_tokens,
             prefill_tbo_min_ctx=self.prefill_tbo_min_ctx,
@@ -507,7 +510,7 @@ class WorkerRuntimeConfig:
             f"dsa_decode={int(self.enable_sm120_dsa_decode)} "
             f"mega_gate={int(self.enable_sm12x_mega_gate)}(min_m={self.mega_gate_min_tokens},pdl={int(self.mega_gate_enable_pdl)}) "
             f"mhc_overlap={int(self.enable_sm120_mhc_overlap)}(fuse_ar={int(self.enable_sm120_fuse_mhc_ar)}) "
-            f"sm120_attn=(zero_c={int(self.sm120_fp8_fmha_zero_c_qk)},recycle={int(self.sm120_fp8_fmha_score_recycling)},nvfp4_leg={int(self.sm120_nvfp4_legacy_preprocess)}) "
+            f"sm120_attn=(zero_c={int(self.sm120_fp8_fmha_zero_c_qk)},recycle={int(self.sm120_fp8_fmha_score_recycling)},mla_pf={int(self.enable_sm120_mla_rope_prefetch)},nvfp4_leg={int(self.sm120_nvfp4_legacy_preprocess)}) "
             f"qwen_gdn={int(self.qwen_enable_fused_gdn)}:{self.qwen_gdn_decode_mode} "
             f"verify_graphs={int(not self.disable_verify_graphs)} "
             f"draft_graphs={int(not self.disable_draft_graphs)} "

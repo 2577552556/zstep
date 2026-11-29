@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import ctypes
 from datetime import timedelta
 import gc
@@ -340,6 +340,15 @@ class RuntimeLoop:
         self.args = args
         self.runtime_config: WorkerRuntimeConfig = WorkerRuntimeConfig.from_env()
         self.runtime_config.apply_flashinfer_attention_env()
+        if not self.runtime_config.is_sail_backend():
+            with suppress(ImportError):
+                from zstep_worker.kernels_sm120.nvfp4_attn_preprocess import (
+                    maybe_install_flashinfer_nvfp4_preprocess_patch,
+                )
+
+                maybe_install_flashinfer_nvfp4_preprocess_patch(
+                    legacy_preprocess=self.runtime_config.sm120_nvfp4_legacy_preprocess
+                )
         if args.rank == 0:
             print(self.runtime_config.format_log_line(), flush=True)
         # Pin host CPU affinity to this rank's PCIe NUMA domain BEFORE touching SHM or CUDA.
