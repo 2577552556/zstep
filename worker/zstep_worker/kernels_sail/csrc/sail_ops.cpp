@@ -48,6 +48,45 @@ void launch_icn_allreduce_mhc_post_bf16_cuda(
     int threads,
     std::uintptr_t stream_handle);
 
+void launch_hier_icn_allreduce_bf16_cuda(
+    const void* input_ptr,
+    void* output_ptr,
+    uint64_t* control_ptr,
+    const std::uintptr_t* peer_ipc_ptrs,
+    std::uintptr_t abort_dev_ptr,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank,
+    int blocks,
+    int threads,
+    std::uintptr_t stream_handle);
+
+void launch_ring4_icn_allreduce_bf16_cuda(
+    const void* input_ptr,
+    void* output_ptr,
+    uint64_t* control_ptr,
+    const std::uintptr_t* peer_ipc_ptrs,
+    std::uintptr_t abort_dev_ptr,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank,
+    int blocks,
+    int threads,
+    std::uintptr_t stream_handle);
+
+void launch_ring4_icn_allreduce_f32_cuda(
+    const void* input_ptr,
+    void* output_ptr,
+    uint64_t* control_ptr,
+    const std::uintptr_t* peer_ipc_ptrs,
+    std::uintptr_t abort_dev_ptr,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank,
+    int blocks,
+    int threads,
+    std::uintptr_t stream_handle);
+
 void launch_mhc_vec_single_splitk_bf16_cuda(
     const void* x_ptr,
     const float* hc_fn_ptr,
@@ -559,6 +598,36 @@ void launch_indexer_topk512_slots_cuda(
     int bt_width,
     int eff_max_c,
     int mla_arena_base,
+    std::uintptr_t stream_handle);
+
+void launch_indexer_candidate_blocks_cuda(
+    const float* scores_red_ptr,
+    const int32_t* positions_ptr,
+    uint32_t* cand_blk_mask_ptr,
+    int rows,
+    int compress_ratio,
+    int eff_max_c,
+    int block_size,
+    int topk_blocks,
+    int mask_words,
+    std::uintptr_t stream_handle);
+
+void launch_indexer_longctx_topk512_slots_cuda(
+    const float* scores_red_ptr,
+    const uint32_t* cand_blk_mask_ptr,
+    const int32_t* mla_bt_ptr,
+    const int64_t* row_seq_ids_ptr,
+    const int32_t* positions_ptr,
+    int32_t* shared_full_topk_ptr,
+    int rows,
+    int compress_ratio,
+    int lat_pp,
+    int bt_width,
+    int eff_max_c,
+    int mla_arena_base,
+    int use_cand_mask,
+    int cand_block_size,
+    int mask_words,
     std::uintptr_t stream_handle);
 
 void launch_sparse_attn_tp8_bf16_cuda(
@@ -1882,5 +1951,187 @@ void launch_fused_mtp_ctx_kv_epilogue_bf16(
         static_cast<int>(rope_dim),
         layer_swa_base,
         static_cast<float>(eps),
+        stream_handle);
+}
+
+void launch_indexer_candidate_blocks(
+    torch::Tensor scores_red,
+    torch::Tensor positions,
+    torch::Tensor cand_blk_mask,
+    int64_t compress_ratio,
+    int64_t eff_max_c,
+    int64_t block_size,
+    int64_t topk_blocks,
+    std::uintptr_t stream_handle) {
+    const int rows = static_cast<int>(scores_red.size(0));
+    if (rows <= 0) return;
+    TORCH_CHECK(
+        scores_red.is_cuda() && scores_red.scalar_type() == at::kFloat && scores_red.is_contiguous(),
+        "scores_red must be contiguous CUDA FP32");
+    TORCH_CHECK(
+        cand_blk_mask.is_cuda() && cand_blk_mask.scalar_type() == at::kInt &&
+            cand_blk_mask.is_contiguous() && cand_blk_mask.dim() == 2 &&
+            cand_blk_mask.size(0) >= rows,
+        "cand_blk_mask must be contiguous 2D CUDA int32 bitmask");
+    const int num_blk = static_cast<int>((eff_max_c + block_size - 1) / block_size);
+    TORCH_CHECK(num_blk <= 8192, "indexer_candidate_blocks supports num_blk <= 8192");
+    const int mask_words = static_cast<int>(cand_blk_mask.size(1));
+    TORCH_CHECK(mask_words >= (num_blk + 31) / 32, "cand_blk_mask mask_words too small");
+    launch_indexer_candidate_blocks_cuda(
+        scores_red.data_ptr<float>(),
+        positions.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(cand_blk_mask.data_ptr<int32_t>()),
+        rows,
+        static_cast<int>(compress_ratio),
+        static_cast<int>(eff_max_c),
+        static_cast<int>(block_size),
+        static_cast<int>(topk_blocks),
+        mask_words,
+        stream_handle);
+}
+
+void launch_indexer_longctx_topk512_slots(
+    torch::Tensor scores_red,
+    torch::Tensor cand_blk_mask,
+    torch::Tensor mla_bt,
+    torch::Tensor row_seq_ids,
+    torch::Tensor positions,
+    torch::Tensor shared_full_topk,
+    int64_t compress_ratio,
+    int64_t lat_pp,
+    int64_t bt_width,
+    int64_t eff_max_c,
+    int64_t mla_arena_base,
+    int64_t use_cand_mask,
+    int64_t cand_block_size,
+    std::uintptr_t stream_handle) {
+    const int rows = static_cast<int>(scores_red.size(0));
+    if (rows <= 0) return;
+    TORCH_CHECK(
+        scores_red.is_cuda() && scores_red.scalar_type() == at::kFloat && scores_red.is_contiguous(),
+        "scores_red must be contiguous CUDA FP32");
+    const uint32_t* cand_ptr = nullptr;
+    int mask_words = 0;
+    if (use_cand_mask != 0) {
+        TORCH_CHECK(
+            cand_blk_mask.is_cuda() && cand_blk_mask.scalar_type() == at::kInt &&
+                cand_blk_mask.is_contiguous() && cand_blk_mask.dim() == 2 &&
+                cand_blk_mask.size(0) >= rows,
+            "cand_blk_mask must be contiguous 2D CUDA int32 bitmask");
+        cand_ptr = reinterpret_cast<const uint32_t*>(cand_blk_mask.data_ptr<int32_t>());
+        mask_words = static_cast<int>(cand_blk_mask.size(1));
+    }
+    launch_indexer_longctx_topk512_slots_cuda(
+        scores_red.data_ptr<float>(),
+        cand_ptr,
+        mla_bt.data_ptr<int32_t>(),
+        row_seq_ids.data_ptr<int64_t>(),
+        positions.data_ptr<int32_t>(),
+        shared_full_topk.data_ptr<int32_t>(),
+        rows,
+        static_cast<int>(compress_ratio),
+        static_cast<int>(lat_pp),
+        static_cast<int>(bt_width),
+        static_cast<int>(eff_max_c),
+        static_cast<int>(mla_arena_base),
+        use_cand_mask != 0 ? 1 : 0,
+        static_cast<int>(cand_block_size),
+        mask_words,
+        stream_handle);
+}
+
+void launch_hier_icn_allreduce_bf16(
+    torch::Tensor input,
+    torch::Tensor output,
+    torch::Tensor control,
+    torch::Tensor peer_ipc_ptrs,
+    int64_t abort_dev_ptr,
+    int64_t slot_stride_bytes,
+    int64_t rank,
+    int64_t blocks,
+    int64_t threads,
+    std::uintptr_t stream_handle) {
+    const int64_t numel = input.numel();
+    if (numel == 0) return;
+    TORCH_CHECK(
+        input.is_cuda() && output.is_cuda() && input.scalar_type() == at::kBFloat16 &&
+            output.scalar_type() == at::kBFloat16 && input.is_contiguous() && output.is_contiguous(),
+        "hier_icn_allreduce_bf16 expects contiguous CUDA BF16 tensors");
+    TORCH_CHECK((numel & 7) == 0, "hier_icn_allreduce_bf16 requires numel divisible by 8");
+    launch_hier_icn_allreduce_bf16_cuda(
+        input.data_ptr(),
+        output.data_ptr(),
+        reinterpret_cast<uint64_t*>(control.data_ptr<int64_t>()),
+        reinterpret_cast<const std::uintptr_t*>(peer_ipc_ptrs.data_ptr<int64_t>()),
+        static_cast<std::uintptr_t>(abort_dev_ptr),
+        slot_stride_bytes,
+        numel >> 3,
+        static_cast<int>(rank),
+        static_cast<int>(blocks),
+        static_cast<int>(threads),
+        stream_handle);
+}
+
+void launch_ring4_icn_allreduce_bf16(
+    torch::Tensor input,
+    torch::Tensor output,
+    torch::Tensor control,
+    torch::Tensor peer_ipc_ptrs,
+    int64_t abort_dev_ptr,
+    int64_t slot_stride_bytes,
+    int64_t rank,
+    int64_t blocks,
+    int64_t threads,
+    std::uintptr_t stream_handle) {
+    const int64_t numel = input.numel();
+    if (numel == 0) return;
+    TORCH_CHECK(
+        input.is_cuda() && output.is_cuda() && input.scalar_type() == at::kBFloat16 &&
+            output.scalar_type() == at::kBFloat16 && input.is_contiguous() && output.is_contiguous(),
+        "ring4_icn_allreduce_bf16 expects contiguous CUDA BF16 tensors");
+    TORCH_CHECK((numel & 7) == 0, "ring4_icn_allreduce_bf16 requires numel divisible by 8");
+    launch_ring4_icn_allreduce_bf16_cuda(
+        input.data_ptr(),
+        output.data_ptr(),
+        reinterpret_cast<uint64_t*>(control.data_ptr<int64_t>()),
+        reinterpret_cast<const std::uintptr_t*>(peer_ipc_ptrs.data_ptr<int64_t>()),
+        static_cast<std::uintptr_t>(abort_dev_ptr),
+        slot_stride_bytes,
+        numel >> 3,
+        static_cast<int>(rank),
+        static_cast<int>(blocks),
+        static_cast<int>(threads),
+        stream_handle);
+}
+
+void launch_ring4_icn_allreduce_f32(
+    torch::Tensor input,
+    torch::Tensor output,
+    torch::Tensor control,
+    torch::Tensor peer_ipc_ptrs,
+    int64_t abort_dev_ptr,
+    int64_t slot_stride_bytes,
+    int64_t rank,
+    int64_t blocks,
+    int64_t threads,
+    std::uintptr_t stream_handle) {
+    const int64_t numel = input.numel();
+    if (numel == 0) return;
+    TORCH_CHECK(
+        input.is_cuda() && output.is_cuda() && input.scalar_type() == at::kFloat &&
+            output.scalar_type() == at::kFloat && input.is_contiguous() && output.is_contiguous(),
+        "ring4_icn_allreduce_f32 expects contiguous CUDA FP32 tensors");
+    TORCH_CHECK((numel & 3) == 0, "ring4_icn_allreduce_f32 requires numel divisible by 4");
+    launch_ring4_icn_allreduce_f32_cuda(
+        input.data_ptr(),
+        output.data_ptr(),
+        reinterpret_cast<uint64_t*>(control.data_ptr<int64_t>()),
+        reinterpret_cast<const std::uintptr_t*>(peer_ipc_ptrs.data_ptr<int64_t>()),
+        static_cast<std::uintptr_t>(abort_dev_ptr),
+        slot_stride_bytes,
+        numel >> 2,
+        static_cast<int>(rank),
+        static_cast<int>(blocks),
+        static_cast<int>(threads),
         stream_handle);
 }

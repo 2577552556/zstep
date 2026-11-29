@@ -465,6 +465,107 @@ def _triton_sparse_attn_splitk_stage1_kernel(
     )
 
 
+@triton.jit(
+    do_not_specialize=(
+        "weight_scale",
+        "compress_ratio",
+        "lat_pp",
+        "bt_width",
+        "eff_max_c",
+        "rows",
+    ),
+    do_not_specialize_on_alignment=(
+        "q_ptr",
+        "w_ptr",
+        "k_cache_ptr",
+        "mla_bt_row_ptr",
+        "pos_ptr",
+        "scores_ptr",
+    ),
+)
+def _triton_indexer_paged_score_kernel(
+    q_ptr,  # [rows, 4, 128] bf16
+    w_ptr,  # [rows, 4] bf16
+    k_cache_ptr,  # [num_pages, lat_pp, 128] bf16
+    mla_bt_row_ptr,  # [bt_width] int32 (single sequence row)
+    pos_ptr,  # [rows] int32
+    scores_ptr,  # [rows, eff_max_c] fp32
+    weight_scale,
+    compress_ratio,
+    lat_pp,
+    bt_width,
+    eff_max_c,
+    rows,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Tiled AIU Tensor-Core paged Indexer scoring (`9.7x-9.9x` faster than SIMT for long prefill)."""
+    pid_m = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    offs_d = tl.arange(0, 128)
+    mask_m = offs_m < rows
+    mask_c = offs_c < eff_max_c
+
+    pos = tl.load(pos_ptr + offs_m, mask=mask_m, other=-1)
+    comp_len = tl.maximum((pos + 1) // compress_ratio, 0)
+    max_cl = tl.max(comp_len, axis=0)
+    c_start = pid_c * BLOCK_C
+
+    if c_start >= max_cl:
+        tl.store(
+            scores_ptr + offs_m[:, None].to(tl.int64) * eff_max_c + offs_c[None, :],
+            tl.zeros((BLOCK_M, BLOCK_C), dtype=tl.float32),
+            mask=mask_m[:, None] & mask_c[None, :],
+        )
+        return
+
+    page_col = offs_c // lat_pp
+    in_page = offs_c - page_col * lat_pp
+    valid_pcol = mask_c & (page_col < bt_width)
+    phys_p = tl.load(
+        mla_bt_row_ptr + tl.where(valid_pcol, page_col, 0),
+        mask=valid_pcol,
+        other=0,
+    )
+    valid_k = valid_pcol & (phys_p > 0)
+    k_slot = tl.where(valid_k, phys_p.to(tl.int64) * lat_pp + in_page, 0)
+    k_tile = tl.load(
+        k_cache_ptr + k_slot[:, None] * 128 + offs_d[None, :],
+        mask=valid_k[:, None],
+        other=0.0,
+    ).to(tl.bfloat16)
+    k_t = tl.trans(k_tile)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_C), dtype=tl.float32)
+    for h in tl.static_range(4):
+        q_h = tl.load(
+            q_ptr + (offs_m[:, None].to(tl.int64) * 4 + h) * 128 + offs_d[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+        w_h = (
+            tl.load(w_ptr + offs_m.to(tl.int64) * 4 + h, mask=mask_m, other=0.0).to(tl.float32)
+            * weight_scale
+        )
+        dot = tl.dot(q_h, k_t).to(tl.bfloat16).to(tl.float32)
+        acc += tl.maximum(dot, 0.0) * w_h[:, None]
+
+    valid_entry = (
+        mask_m[:, None]
+        & mask_c[None, :]
+        & (offs_c[None, :] < comp_len[:, None])
+        & valid_k[None, :]
+    )
+    acc = tl.where(valid_entry, acc, 0.0)
+    tl.store(
+        scores_ptr + offs_m[:, None].to(tl.int64) * eff_max_c + offs_c[None, :],
+        acc,
+        mask=mask_m[:, None] & mask_c[None, :],
+    )
+
+
 def watched_sail_triton_kernels() -> list[tuple[str, object]]:
     return [
         ("sail_moe_gate_up", _mxfp4_moe_grouped_gate_up_kernel),
@@ -472,6 +573,7 @@ def watched_sail_triton_kernels() -> list[tuple[str, object]]:
         ("sail_moe_combine", _moe_combine_pairs_and_shared_kernel),
         ("sail_sparse_attn_tp8", _triton_sparse_attn_tp8_kernel),
         ("sail_sparse_attn_splitk", _triton_sparse_attn_splitk_stage1_kernel),
+        ("sail_indexer_paged_tc", _triton_indexer_paged_score_kernel),
     ]
 
 
@@ -905,6 +1007,108 @@ def indexer_topk512_slots(
     return shared_full_topk
 
 
+def indexer_paged_score_tc(
+    q_idx: torch.Tensor,
+    w_idx: torch.Tensor,
+    k_cache: torch.Tensor,
+    mla_bt_row: torch.Tensor,
+    positions_i32: torch.Tensor,
+    *,
+    scores_out: torch.Tensor,
+    weight_scale: float,
+    compress_ratio: int,
+    lat_pp: int,
+    bt_width: int,
+    eff_max_c: int,
+) -> torch.Tensor:
+    """Single-sequence AIU Tensor-Core paged Indexer scoring (`BLOCK_M=64, BLOCK_C=64, nw=4`)."""
+    rows = int(q_idx.shape[0])
+    if rows <= 0 or eff_max_c <= 0:
+        return scores_out
+    grid = (triton.cdiv(rows, 64), triton.cdiv(eff_max_c, 64))
+    _triton_indexer_paged_score_kernel[grid](
+        q_idx,
+        w_idx,
+        k_cache,
+        mla_bt_row,
+        positions_i32,
+        scores_out,
+        float(weight_scale),
+        int(compress_ratio),
+        int(lat_pp),
+        int(bt_width),
+        int(eff_max_c),
+        rows,
+        BLOCK_M=64,
+        BLOCK_C=64,
+        num_warps=4,
+    )
+    return scores_out
+
+
+def indexer_candidate_blocks(
+    scores_red: torch.Tensor,
+    positions_i32: torch.Tensor,
+    *,
+    cand_blk_mask: torch.Tensor,
+    compress_ratio: int,
+    eff_max_c: int,
+    block_size: int = 8,
+    topk_blocks: int = 2048,
+) -> torch.Tensor:
+    ext = get_sail_ops_extension()
+    stream_handle = torch.cuda.current_stream(scores_red.device).cuda_stream
+    ext.launch_indexer_candidate_blocks(
+        scores_red,
+        positions_i32,
+        cand_blk_mask,
+        int(compress_ratio),
+        int(eff_max_c),
+        int(block_size),
+        int(topk_blocks),
+        stream_handle,
+    )
+    return cand_blk_mask
+
+
+def indexer_longctx_topk512_slots(
+    scores_red: torch.Tensor,
+    mla_bt: torch.Tensor,
+    row_seq_ids: torch.Tensor,
+    positions_i32: torch.Tensor,
+    *,
+    shared_full_topk: torch.Tensor,
+    compress_ratio: int,
+    lat_pp: int,
+    bt_width: int,
+    eff_max_c: int,
+    mla_arena_base: int,
+    cand_blk_mask: torch.Tensor | None = None,
+    cand_block_size: int = 8,
+) -> torch.Tensor:
+    ext = get_sail_ops_extension()
+    stream_handle = torch.cuda.current_stream(scores_red.device).cuda_stream
+    use_cand = 1 if cand_blk_mask is not None else 0
+    mask_t = cand_blk_mask if cand_blk_mask is not None else positions_i32
+    ext.launch_indexer_longctx_topk512_slots(
+        scores_red,
+        mask_t,
+        mla_bt,
+        row_seq_ids,
+        positions_i32,
+        shared_full_topk,
+        int(compress_ratio),
+        int(lat_pp),
+        int(bt_width),
+        int(eff_max_c),
+        int(mla_arena_base),
+        use_cand,
+        int(cand_block_size),
+        stream_handle,
+    )
+    return shared_full_topk
+
+
 def mhc_post(
     sub_out: torch.Tensor,
     residual: torch.Tensor,
@@ -1196,10 +1400,14 @@ def dsv41_moe_tp8_forward(
             gemv_thr_arg,
             stream_handle,
         )
-    elif prefill_backend == "dequant_acblas" and (
+    elif prefill_backend in ("dequant_acblas", "dequant_acblas_exact") and (
         not torch.cuda.is_current_stream_capturing() or deq_w_buf is not None
     ):
-        eff_bm = 64 if rows >= 1024 else (32 if rows >= 256 else block_m)
+        is_exact = prefill_backend == "dequant_acblas_exact"
+        if is_exact and rows >= 4096:
+            eff_bm = 128
+        else:
+            eff_bm = 64 if rows >= 1024 else (32 if rows >= 256 else block_m)
         max_tiles = (num_pairs + eff_bm - 1) // eff_bm + num_experts
         ext.launch_moe_align_block_size(
             t_ids.view(-1),
@@ -1214,21 +1422,31 @@ def dsv41_moe_tp8_forward(
             max_tiles,
             min(num_experts, num_pairs) + max(0, num_pairs - num_experts) // eff_bm,
         )
+        if is_exact and not torch.cuda.is_current_stream_capturing() and rows >= 512:
+            eff_tiles = min(upper_tiles, int(num_valid_tiles_buf[0].item()))
+        else:
+            eff_tiles = upper_tiles
         chunk_t = 64
+        w13_rows = 2 * inter_per_rank
+        need_a = chunk_t * eff_bm * hidden_dim
+        need_gu = chunk_t * eff_bm * w13_rows
+        need_i = chunk_t * eff_bm * inter_per_rank
         if (
             deq_w_buf is None
             or tile_a_buf is None
+            or tile_a_buf.numel() < need_a
             or tile_gu_buf is None
             or tile_gu_buf.dtype != torch.float32
+            or tile_gu_buf.numel() < need_gu
             or tile_inter_buf is None
+            or tile_inter_buf.numel() < need_i
         ):
             deq_w_buf, tile_a_buf, tile_gu_buf, tile_inter_buf = _get_dequant_acblas_scratch(
-                x.device, chunk_t, 64, inter_per_rank, hidden_dim
+                x.device, chunk_t, max(64, eff_bm), inter_per_rank, hidden_dim
             )
         p_out = pair_out_buf[:num_pairs]
-        w13_rows = 2 * inter_per_rank
-        for t_off in range(0, upper_tiles, chunk_t):
-            ct = min(chunk_t, upper_tiles - t_off)
+        for t_off in range(0, eff_tiles, chunk_t):
+            ct = min(chunk_t, eff_tiles - t_off)
             deq_ct_arg = ct
             ta_v = tile_a_buf.view(-1)[: ct * eff_bm * hidden_dim].view(ct, eff_bm, hidden_dim)
             dw13_v = deq_w_buf.view(-1)[: ct * w13_rows * hidden_dim].view(

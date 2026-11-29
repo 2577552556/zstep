@@ -903,16 +903,21 @@ class DeepSeekV41SailDSparkDrafter:
             topk_3d[:, :, 128 + k :] = -1
 
             attn_o = runner.attn_out_buf[:rows]
+            p_lim = min(rows, 64) * 64
             sail_ops.sparse_attn_tp8_forward(
                 q,
                 runner.kv_arena,
                 stage.attn_sink_f32,
                 topk_view,
                 out=attn_o,
-                partial_acc=runner.attn_partial_acc[: rows * 64],
-                partial_m=runner.attn_partial_m[: rows * 64],
-                partial_l=runner.attn_partial_l[: rows * 64],
-                q_pad64_buf=runner.attn_q_pad64_buf[:rows],
+                partial_acc=runner.attn_partial_acc[:p_lim],
+                partial_m=runner.attn_partial_m[:p_lim],
+                partial_l=runner.attn_partial_l[:p_lim],
+                q_pad64_buf=(
+                    runner.attn_q_pad64_buf[:rows]
+                    if runner.attn_q_pad64_buf is not None
+                    else None
+                ),
                 sm_scale=runner.sm_scale,
                 backend=runner.sparse_attn_backend,
             )
@@ -1078,7 +1083,7 @@ class DeepSeekV41SailDSparkDrafter:
                     min=0, max=runner.vocab_size - 1
                 )
         else:
-            assert runner.head_weight_f32 is not None
+            assert runner.head_weight_f32 is not None and runner.logits_f32_buf is not None
             base_logits = runner.logits_f32_buf[:rows]
             torch.matmul(head_hidden.float(), runner.head_weight_f32.t(), out=base_logits)
             base_3d = base_logits.view(b, k, self.vpr)
@@ -1492,6 +1497,7 @@ class DeepSeekV41SailStepRunner:
         self.engram_indexer_backend = self.runtime_config.sail_engram_indexer_backend
         self.lm_head_dtype = self.runtime_config.sail_lm_head_dtype
         self.ar_fuse_mhc_post = int(self.runtime_config.sail_ar_fuse_mhc_post)
+        self.longctx_graphs = int(self.runtime_config.sail_longctx_graphs)
         ar_blocks = int(self.runtime_config.sail_ar_blocks or allreduce_blocks)
         ar_threads = int(self.runtime_config.sail_ar_threads or allreduce_threads)
 
@@ -1512,6 +1518,15 @@ class DeepSeekV41SailStepRunner:
             (self.max_model_len + 127) // 128,
         )
         self.decode_graph_max_seq_len = min(self.max_model_len, 2048)
+        if self.longctx_graphs == 1 and self.max_model_len > 2048:
+            lc_tiers = [2048]
+            for t in (10240, 18432):
+                if t < self.max_model_len:
+                    lc_tiers.append(t)
+            lc_tiers.append(self.max_model_len)
+            self.decode_graph_tiers: list[int] = lc_tiers
+        else:
+            self.decode_graph_tiers = [self.decode_graph_max_seq_len]
         self.max_graph_bucket = min(
             self.max_seqs, int(bridge.superblock.max_decode_graph_seqs)
         )
@@ -1530,6 +1545,32 @@ class DeepSeekV41SailStepRunner:
             torch.cuda.synchronize(self.device)
             del _warm_pccl
 
+        if self.pccl_group is not None:
+            bf16_ipc_rows = max(
+                1024,
+                (pccl_min_b // (2 * 6144)) + 64,
+                self.max_graph_bucket,
+            )
+        else:
+            bf16_ipc_rows = min(max(self.max_step_tokens, 512), 4096)
+        has_verify_spec = (
+            self.spec_method != "none"
+            and self.num_spec_tokens > 0
+            and not self.runtime_config.disable_verify_graphs
+        )
+        self._max_lc_graph_rows: int = (
+            max(16, 8 * (self.num_spec_tokens + 1))
+            if (self.longctx_graphs == 1 and has_verify_spec)
+            else (16 if self.longctx_graphs == 1 else 0)
+        )
+        ar_algo = str(self.runtime_config.sail_ar_algo)
+        max_lc_tier = self.decode_graph_tiers[-1]
+        max_f32_ar_elems = max(
+            max(self.max_seqs, 256) * self.decode_graph_max_seq_len,
+            self._max_lc_graph_rows * max_lc_tier,
+            4194304 if (ar_algo == "ring4_icn" and self.world_size == 8) else 0,
+        )
+
         self.icn_comm = PpuIcnCollectives(
             name=allreduce_name,
             rank=self.rank,
@@ -1541,8 +1582,9 @@ class DeepSeekV41SailStepRunner:
             threads=ar_threads,
             oneshot_max_bytes=int(self.runtime_config.sail_ar_oneshot_max_bytes),
             pccl_min_bytes=pccl_min_b,
-            max_bf16_ar_elements=max(self.max_step_tokens, 512) * 6144,
-            max_f32_ar_elements=max(self.max_seqs, 256) * self.decode_graph_max_seq_len,
+            ar_algo=ar_algo,
+            max_bf16_ar_elements=bf16_ipc_rows * 6144,
+            max_f32_ar_elements=max_f32_ar_elems,
             max_bf16_ag_input_elements=max(self.max_seqs, 128) * self.vocab_per_rank,
             max_top2_rows=max(self.max_step_tokens, 512),
         )
@@ -1603,9 +1645,11 @@ class DeepSeekV41SailStepRunner:
         # Warm up watched Triton kernels across representative shapes BEFORE `RuntimeLoop` spy attach
         self._warmup_watched_triton_kernels()
 
-        # Capture full-40-layer `CUDAGraph` decode buckets (+ verify & DSpark draft graphs)
+        # Capture full-40-layer `CUDAGraph` decode buckets (+ tiered long-ctx, verify & DSpark draft graphs)
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.decode_graphs_by_tier: dict[int, dict[int, torch.cuda.CUDAGraph]] = {}
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.verify_graphs_by_tier: dict[int, dict[int, torch.cuda.CUDAGraph]] = {}
         self.verify_graph_main_x: dict[int, torch.Tensor | None] = {}
         self.verify_buckets: list[int] = []
         self.dspark_drafter: DeepSeekV41SailDSparkDrafter | None = None
@@ -1627,6 +1671,7 @@ class DeepSeekV41SailStepRunner:
             print(
                 f"[zstep-sail] DeepSeekV41SailStepRunner TP=8 ready in "
                 f"{time.monotonic() - t0:.2f}s | decode_graphs={sorted(self.decode_graphs)} | "
+                f"lc_tiers={self.decode_graph_tiers} | "
                 f"verify_graphs={sorted(self.verify_graphs)} | "
                 f"dspark={self.dspark_enabled} | "
                 f"free_hbm={free_b / (1024**3):.2f}/{tot_b / (1024**3):.2f} GiB",
@@ -2477,13 +2522,16 @@ class DeepSeekV41SailStepRunner:
         self.attn_out_buf = torch.zeros(
             (max_t, 8, self.head_dim), dtype=torch.bfloat16, device=dev
         )
+        partial_rows = min(max_t, 64)
         self.attn_partial_acc = torch.zeros(
-            (max_t * 64, self.head_dim), dtype=torch.float32, device=dev
+            (partial_rows * 64, self.head_dim), dtype=torch.float32, device=dev
         )
-        self.attn_partial_m = torch.zeros((max_t * 64,), dtype=torch.float32, device=dev)
-        self.attn_partial_l = torch.zeros((max_t * 64,), dtype=torch.float32, device=dev)
-        self.attn_q_pad64_buf = torch.zeros(
-            (max_t, 64, self.head_dim), dtype=torch.bfloat16, device=dev
+        self.attn_partial_m = torch.zeros((partial_rows * 64,), dtype=torch.float32, device=dev)
+        self.attn_partial_l = torch.zeros((partial_rows * 64,), dtype=torch.float32, device=dev)
+        self.attn_q_pad64_buf: torch.Tensor | None = (
+            torch.zeros((max_t, 64, self.head_dim), dtype=torch.bfloat16, device=dev)
+            if self.sparse_attn_backend in ("auto", "flash_mla")
+            else None
         )
         self.o_lora_buf = torch.zeros((max_t, self.o_lora_rank), dtype=torch.bfloat16, device=dev)
         self.sub_local_buf = torch.zeros(
@@ -2522,28 +2570,33 @@ class DeepSeekV41SailStepRunner:
         self.moe_inter_buf = torch.zeros(
             (max_pairs, self.inter_per_rank), dtype=torch.bfloat16, device=dev
         )
+        max_sorted_slots = max(
+            max_tiles * 64,
+            ((max_pairs + 127) // 128 + self.n_routed_experts + 2) * 128,
+        )
         self.sorted_pair_ids_buf = torch.full(
-            (max_tiles * 64,), -1, dtype=torch.int32, device=dev
+            (max_sorted_slots,), -1, dtype=torch.int32, device=dev
         )
         self.expert_ids_per_tile_buf = torch.zeros((max_tiles,), dtype=torch.int32, device=dev)
         self.num_valid_tiles_buf = torch.zeros((1,), dtype=torch.int32, device=dev)
         self.pair_out_buf = torch.zeros(
             (max_pairs, self.hidden_size), dtype=torch.bfloat16, device=dev
         )
-        if self.moe_prefill_backend == "dequant_acblas":
+        if self.moe_prefill_backend in ("dequant_acblas", "dequant_acblas_exact"):
+            tile_bm_cap = 128 if self.moe_prefill_backend == "dequant_acblas_exact" else 64
             self.moe_deq_w_buf: torch.Tensor | None = torch.zeros(
                 (64, 2 * self.inter_per_rank, self.hidden_size),
                 dtype=torch.bfloat16,
                 device=dev,
             )
             self.moe_tile_a_buf: torch.Tensor | None = torch.zeros(
-                (64, 64, self.hidden_size), dtype=torch.bfloat16, device=dev
+                (64, tile_bm_cap, self.hidden_size), dtype=torch.bfloat16, device=dev
             )
             self.moe_tile_gu_buf: torch.Tensor | None = torch.zeros(
-                (64, 64, 2 * self.inter_per_rank), dtype=torch.float32, device=dev
+                (64, tile_bm_cap, 2 * self.inter_per_rank), dtype=torch.float32, device=dev
             )
             self.moe_tile_inter_buf: torch.Tensor | None = torch.zeros(
-                (64, 64, self.inter_per_rank), dtype=torch.bfloat16, device=dev
+                (64, tile_bm_cap, self.inter_per_rank), dtype=torch.bfloat16, device=dev
             )
         else:
             self.moe_deq_w_buf = None
@@ -2560,19 +2613,34 @@ class DeepSeekV41SailStepRunner:
         self.idx_weights_buf = torch.zeros(
             (max_t, self.index_local_heads), dtype=torch.bfloat16, device=dev
         )
+        max_lc_tier = self.decode_graph_tiers[-1]
+        idx_score_cap = max(
+            max_t * self.decode_graph_max_seq_len,
+            16 * 1024 * 1024,
+            self._max_lc_graph_rows * max_lc_tier,
+        )
         self.idx_scores_local_buf = torch.zeros(
-            (max_t, self.decode_graph_max_seq_len), dtype=torch.float32, device=dev
+            (idx_score_cap,), dtype=torch.float32, device=dev
         )
         self.idx_scores_red_buf = torch.zeros(
-            (max_t, self.decode_graph_max_seq_len), dtype=torch.float32, device=dev
+            (idx_score_cap,), dtype=torch.float32, device=dev
+        )
+        max_cand_blks = (
+            self.max_model_len + self.candidate_block_size - 1
+        ) // self.candidate_block_size
+        max_mask_words = max(1, (max_cand_blks + 31) // 32)
+        self.cand_blk_mask_buf = torch.zeros(
+            (max_t * max_mask_words,), dtype=torch.int32, device=dev
         )
 
         # Final head & DSpark auxiliary hidden workspaces
         self.decode_hidden_gpu = torch.zeros(
             (max_t, self.hidden_size), dtype=torch.bfloat16, device=dev
         )
-        self.logits_f32_buf = torch.zeros(
-            (max_t, self.vocab_per_rank), dtype=torch.float32, device=dev
+        self.logits_f32_buf: torch.Tensor | None = (
+            torch.zeros((max_t, self.vocab_per_rank), dtype=torch.float32, device=dev)
+            if self.lm_head_dtype == "fp32"
+            else None
         )
         self.logits_bf16_buf = torch.zeros(
             (max_t, self.vocab_per_rank), dtype=torch.bfloat16, device=dev
@@ -2679,7 +2747,11 @@ class DeepSeekV41SailStepRunner:
                     partial_acc=self.attn_partial_acc[:256],
                     partial_m=self.attn_partial_m[:256],
                     partial_l=self.attn_partial_l[:256],
-                    q_pad64_buf=self.attn_q_pad64_buf[:4],
+                    q_pad64_buf=(
+                        self.attn_q_pad64_buf[:4]
+                        if self.attn_q_pad64_buf is not None
+                        else None
+                    ),
                     sm_scale=self.sm_scale,
                     backend=bk_w,
                 )
@@ -2694,10 +2766,34 @@ class DeepSeekV41SailStepRunner:
                     partial_acc=self.attn_partial_acc[: 48 * 64],
                     partial_m=self.attn_partial_m[: 48 * 64],
                     partial_l=self.attn_partial_l[: 48 * 64],
-                    q_pad64_buf=self.attn_q_pad64_buf[:48],
+                    q_pad64_buf=(
+                        self.attn_q_pad64_buf[:48]
+                        if self.attn_q_pad64_buf is not None
+                        else None
+                    ),
                     sm_scale=self.sm_scale,
                     backend="triton_splitk",
                 )
+        # Pre-warm watched Triton AIU Tensor-Core paged Indexer (`do_not_specialize` -> 1 binary)
+        if self.indexer_k_cache:
+            for warm_src_i in (0, len(self.indexer_k_cache) - 1):
+                w_lat_pp = self.mla_lat_per_page[warm_src_i]
+                w_cr = 128 // w_lat_pp
+                for w_rows, w_c in ((17, 65), (64, 128)):
+                    if w_rows <= self.max_step_tokens:
+                        sail_ops.indexer_paged_score_tc(
+                            self.idx_q_buf[:w_rows].zero_(),
+                            self.idx_weights_buf[:w_rows].zero_(),
+                            self.indexer_k_cache[warm_src_i],
+                            self.mla_bt_gpu[0],
+                            self.positions_gpu[:w_rows].zero_(),
+                            scores_out=self.idx_scores_local_buf[: w_rows * w_c].view(w_rows, w_c),
+                            weight_scale=self.index_weight_scale,
+                            compress_ratio=w_cr,
+                            lat_pp=w_lat_pp,
+                            bt_width=self.bt_width,
+                            eff_max_c=w_c,
+                        )
         torch.cuda.synchronize(self.device)
 
     # -----------------------------------------------------------------------
@@ -2746,7 +2842,11 @@ class DeepSeekV41SailStepRunner:
             sail_ops.inplace_act_quant_ue8m0(red_emb)
         kv_proj = self.engram_kv_buf[:rows]
         torch.matmul(red_emb, eng.wkv_bf16.t(), out=kv_proj)
-        if self.engram_indexer_backend in ("fused_hggc", "fused_hggc_ozaki"):
+        if self.engram_indexer_backend in (
+            "fused_hggc",
+            "fused_hggc_ozaki",
+            "fused_hggc_ozaki_tc",
+        ):
             sail_ops.engram_gated_residual(
                 h_stream, kv_proj, eng.qk_prod_f32, norm_eps=self.norm_eps
             )
@@ -2791,8 +2891,13 @@ class DeepSeekV41SailStepRunner:
         pos_i32 = self.positions_gpu[:rows]
         mla_pages = self.mla_write_pages_gpu[:rows]
         valid_write = mla_pages > 0
-        fused_ei = self.engram_indexer_backend in ("fused_hggc", "fused_hggc_ozaki")
-        ozaki_ei = self.engram_indexer_backend == "fused_hggc_ozaki"
+        fused_ei = self.engram_indexer_backend in (
+            "fused_hggc",
+            "fused_hggc_ozaki",
+            "fused_hggc_ozaki_tc",
+        )
+        ozaki_ei = self.engram_indexer_backend in ("fused_hggc_ozaki", "fused_hggc_ozaki_tc")
+        tc_ei = self.engram_indexer_backend == "fused_hggc_ozaki_tc"
 
         # 1. Compressor (`layers 2, 8, 14` have `cr=2`; `layer 20` has `cr=1`)
         comp = lw.compressor
@@ -3006,6 +3111,140 @@ class DeepSeekV41SailStepRunner:
 
         pages_needed = min(self.bt_width, (max_c + lat_pp - 1) // lat_pp)
         eff_max_c = min(max_c, pages_needed * lat_pp)
+        capturing = torch.cuda.is_current_stream_capturing()
+        num_blk = (eff_max_c + self.candidate_block_size - 1) // self.candidate_block_size
+        need_cand_src = idx.is_candidate_source and num_blk > self.candidate_topk_blocks
+        mask_words = max(1, (num_blk + 31) // 32)
+        can_radix_lc = num_blk <= 8192
+
+        # Row-tiled AIU Tensor-Core streaming Indexer for long-context prefill (`<= 128 MiB` HBM peak)
+        use_tiled_tc = (
+            tc_ei
+            and not capturing
+            and can_radix_lc
+            and rows >= 16
+            and eff_max_c >= 512
+            and (rows * eff_max_c >= 524288 or eff_max_c > 2048)
+            and (qsl_np is not None or uniform_width >= 1)
+        )
+        if use_tiled_tc:
+            max_score_elems = self.idx_scores_local_buf.numel()
+            if self.pccl_group is None and self.icn_comm.use_ring4_icn:
+                max_score_elems = min(max_score_elems, self.icn_comm.max_f32_ar_elements)
+            row_tile = min(rows, 2048, max(1, max_score_elems // max(1, eff_max_c)))
+            if need_cand_src:
+                cand_out_u32: torch.Tensor | None = self.cand_blk_mask_buf[
+                    : rows * mask_words
+                ].view(rows, mask_words)
+            elif idx.is_candidate_source:
+                cand_out_u32 = None
+            else:
+                cand_out_u32 = candidates_mask
+            use_cand_u32 = (
+                idx.uses_candidates
+                and cand_out_u32 is not None
+                and cand_out_u32.dtype == torch.int32
+            )
+            if qsl_np is not None:
+                seq_spans = [
+                    (s_i, int(qsl_np[s_i]), int(qsl_np[s_i + 1]))
+                    for s_i in range(num_seqs)
+                    if int(qsl_np[s_i + 1]) > int(qsl_np[s_i])
+                ]
+            else:
+                seq_spans = [
+                    (s_i, s_i * uniform_width, (s_i + 1) * uniform_width)
+                    for s_i in range(num_seqs)
+                ]
+            for lo in range(0, rows, row_tile):
+                hi = min(rows, lo + row_tile)
+                t_rows = hi - lo
+                sc_loc = self.idx_scores_local_buf[: t_rows * eff_max_c].view(t_rows, eff_max_c)
+                sc_red = self.idx_scores_red_buf[: t_rows * eff_max_c].view(t_rows, eff_max_c)
+                for s_i, s_beg, s_end in seq_spans:
+                    sub_lo = max(lo, s_beg)
+                    sub_hi = min(hi, s_end)
+                    if sub_hi <= sub_lo:
+                        continue
+                    sub_rows = sub_hi - sub_lo
+                    sc_sub = sc_loc[sub_lo - lo : sub_hi - lo]
+                    if sub_rows >= 16:
+                        sail_ops.indexer_paged_score_tc(
+                            q_idx[sub_lo:sub_hi],
+                            w_idx[sub_lo:sub_hi],
+                            self.indexer_k_cache[kv_src],
+                            self.mla_bt_gpu[s_i],
+                            pos_i32[sub_lo:sub_hi],
+                            scores_out=sc_sub,
+                            weight_scale=self.index_weight_scale,
+                            compress_ratio=cr,
+                            lat_pp=lat_pp,
+                            bt_width=self.bt_width,
+                            eff_max_c=eff_max_c,
+                        )
+                    else:
+                        sail_ops.indexer_paged_score(
+                            q_idx[sub_lo:sub_hi],
+                            w_idx[sub_lo:sub_hi],
+                            self.indexer_k_cache[kv_src],
+                            self.mla_bt_gpu[:num_seqs],
+                            self.row_seq_ids_gpu[sub_lo:sub_hi],
+                            pos_i32[sub_lo:sub_hi],
+                            scores_out=sc_sub,
+                            weight_scale=self.index_weight_scale,
+                            compress_ratio=cr,
+                            lat_pp=lat_pp,
+                            bt_width=self.bt_width,
+                            eff_max_c=eff_max_c,
+                        )
+                ev_ar = self.observer.begin("icn_allreduce")
+                self.icn_comm.all_reduce_f32(sc_loc, output=sc_red)
+                self.observer.end(ev_ar)
+                if need_cand_src:
+                    assert cand_out_u32 is not None
+                    sail_ops.indexer_candidate_blocks(
+                        sc_red,
+                        pos_i32[lo:hi],
+                        cand_blk_mask=cand_out_u32[lo:hi],
+                        compress_ratio=cr,
+                        eff_max_c=eff_max_c,
+                        block_size=self.candidate_block_size,
+                        topk_blocks=self.candidate_topk_blocks,
+                    )
+                tile_cand_mask = (
+                    cand_out_u32[lo:hi]
+                    if (use_cand_u32 and cand_out_u32 is not None)
+                    else None
+                )
+                if eff_max_c <= 2048 and tile_cand_mask is None:
+                    sail_ops.indexer_topk512_slots(
+                        sc_red,
+                        self.mla_bt_gpu[:num_seqs],
+                        self.row_seq_ids_gpu[lo:hi],
+                        pos_i32[lo:hi],
+                        shared_full_topk=self.shared_full_topk_buf[lo:hi],
+                        compress_ratio=cr,
+                        lat_pp=lat_pp,
+                        bt_width=self.bt_width,
+                        eff_max_c=eff_max_c,
+                        mla_arena_base=self.mla_arena_base[kv_src],
+                    )
+                else:
+                    sail_ops.indexer_longctx_topk512_slots(
+                        sc_red,
+                        self.mla_bt_gpu[:num_seqs],
+                        self.row_seq_ids_gpu[lo:hi],
+                        pos_i32[lo:hi],
+                        shared_full_topk=self.shared_full_topk_buf[lo:hi],
+                        compress_ratio=cr,
+                        lat_pp=lat_pp,
+                        bt_width=self.bt_width,
+                        eff_max_c=eff_max_c,
+                        mla_arena_base=self.mla_arena_base[kv_src],
+                        cand_blk_mask=tile_cand_mask,
+                        cand_block_size=self.candidate_block_size,
+                    )
+            return cand_out_u32
 
         max_score_elems = self.idx_scores_local_buf.numel()
         if rows * eff_max_c <= max_score_elems:
@@ -3085,7 +3324,19 @@ class DeepSeekV41SailStepRunner:
                     ).sum(dim=1)
 
         ev_ar = self.observer.begin("icn_allreduce")
-        self.icn_comm.all_reduce_f32(scores_local, output=scores_red)
+        if rows * eff_max_c > max_score_elems and self.pccl_group is not None:
+            # Tile PCCL FP32 AllReduce through the static `idx_scores_red_buf` (`<= 64 MiB`)
+            # so ephemeral large `torch.empty` allocations never trigger PPU PCCL TLB faults.
+            ar_rows = max(1, max_score_elems // max(1, eff_max_c))
+            for r_lo in range(0, rows, ar_rows):
+                r_hi = min(rows, r_lo + ar_rows)
+                st_v = self.idx_scores_red_buf[: (r_hi - r_lo) * eff_max_c].view(
+                    r_hi - r_lo, eff_max_c
+                )
+                self.icn_comm.all_reduce_f32(scores_local[r_lo:r_hi], output=st_v)
+                scores_red[r_lo:r_hi].copy_(st_v)
+        else:
+            self.icn_comm.all_reduce_f32(scores_local, output=scores_red)
         self.observer.end(ev_ar)
 
         if fused_ei and eff_max_c <= 2048:
@@ -3102,6 +3353,46 @@ class DeepSeekV41SailStepRunner:
                 mla_arena_base=self.mla_arena_base[kv_src],
             )
             return None if idx.is_candidate_source else candidates_mask
+
+        if (tc_ei or self.longctx_graphs == 1) and can_radix_lc:
+            if need_cand_src:
+                cand_u32 = self.cand_blk_mask_buf[: rows * mask_words].view(rows, mask_words)
+                sail_ops.indexer_candidate_blocks(
+                    scores_red,
+                    pos_i32,
+                    cand_blk_mask=cand_u32,
+                    compress_ratio=cr,
+                    eff_max_c=eff_max_c,
+                    block_size=self.candidate_block_size,
+                    topk_blocks=self.candidate_topk_blocks,
+                )
+                candidates_mask = cand_u32
+            elif idx.is_candidate_source:
+                candidates_mask = None
+            active_cand = (
+                candidates_mask
+                if (
+                    idx.uses_candidates
+                    and candidates_mask is not None
+                    and candidates_mask.dtype == torch.int32
+                )
+                else None
+            )
+            sail_ops.indexer_longctx_topk512_slots(
+                scores_red,
+                self.mla_bt_gpu[:num_seqs],
+                self.row_seq_ids_gpu[:rows],
+                pos_i32,
+                shared_full_topk=self.shared_full_topk_buf[:rows],
+                compress_ratio=cr,
+                lat_pp=lat_pp,
+                bt_width=self.bt_width,
+                eff_max_c=eff_max_c,
+                mla_arena_base=self.mla_arena_base[kv_src],
+                cand_blk_mask=active_cand,
+                cand_block_size=self.candidate_block_size,
+            )
+            return candidates_mask
 
         comp_lens = (pos_i32 + 1) // cr
         c_offs = self._comp_arange_gpu[:eff_max_c]
@@ -3359,16 +3650,21 @@ class DeepSeekV41SailStepRunner:
 
             ev_sa = self.observer.begin("sparse_attn_tp8")
             attn_o = self.attn_out_buf[:rows]
+            p_lim = min(rows, 64) * 64
             sail_ops.sparse_attn_tp8_forward(
                 q,
                 self.kv_arena,
                 lw.attn_sink_f32,
                 topk_idxs,
                 out=attn_o,
-                partial_acc=self.attn_partial_acc[: rows * 64],
-                partial_m=self.attn_partial_m[: rows * 64],
-                partial_l=self.attn_partial_l[: rows * 64],
-                q_pad64_buf=self.attn_q_pad64_buf[:rows],
+                partial_acc=self.attn_partial_acc[:p_lim],
+                partial_m=self.attn_partial_m[:p_lim],
+                partial_l=self.attn_partial_l[:p_lim],
+                q_pad64_buf=(
+                    self.attn_q_pad64_buf[:rows]
+                    if self.attn_q_pad64_buf is not None
+                    else None
+                ),
                 sm_scale=self.sm_scale,
                 backend=self.sparse_attn_backend,
             )
@@ -3556,7 +3852,7 @@ class DeepSeekV41SailStepRunner:
         if self.lm_head_dtype == "bf16":
             torch.matmul(sel, self.head_weight_bf16.t(), out=logits_bf16)
         else:
-            assert self.head_weight_f32 is not None
+            assert self.head_weight_f32 is not None and self.logits_f32_buf is not None
             logits_f32 = self.logits_f32_buf[:num_sample]
             torch.matmul(sel.float(), self.head_weight_f32.t(), out=logits_f32)
             logits_bf16.copy_(logits_f32.to(torch.bfloat16))
@@ -3652,12 +3948,17 @@ class DeepSeekV41SailStepRunner:
     # Full-40-Layer Decode & Verify `CUDAGraph` Capture
     # -----------------------------------------------------------------------
 
-    def _run_decode_bucket_forward(self, bucket: int) -> None:
+    def _run_decode_bucket_forward(
+        self, bucket: int, max_seq_len_bound: int | None = None
+    ) -> None:
+        seq_bound = (
+            self.decode_graph_max_seq_len if max_seq_len_bound is None else max_seq_len_bound
+        )
         hidden, _ = self._forward_backbone(
             rows=bucket,
             num_seqs=bucket,
             qsl_gpu=self.decode_qsl_gpu[: bucket + 1],
-            max_seq_len_bound=self.decode_graph_max_seq_len,
+            max_seq_len_bound=seq_bound,
             uniform_width=1,
         )
         self._sample_rows_into_argmax(hidden, None, bucket, all_ranks=True)
@@ -3674,84 +3975,106 @@ class DeepSeekV41SailStepRunner:
         self._capture_stream = capture_stream
         decode_buckets = [b for b in DECODE_GRAPH_BUCKETS if b <= self.max_graph_bucket]
 
-        for b in decode_buckets:
-            self.token_ids_gpu[:b].zero_()
-            self.positions_gpu[:b].zero_()
-            self.lookback_gpu[:b].fill_(-1)
-            self.row_seq_ids_gpu[:b].copy_(self.arange_seqs_i64[:b])
-            self.row_comp_slots_gpu[:b].zero_()
-            self.swa_write_slots_gpu[:b].zero_()
-            self.mla_write_pages_gpu[:b].zero_()
-            self.mla_bt_gpu[:b].zero_()
-            self.swa_bt_gpu[:b].zero_()
-
-            with torch.cuda.stream(capture_stream):
-                for _ in range(2):
-                    self._run_decode_bucket_forward(b)
-            capture_stream.synchronize()
-            dist.barrier(group=self.exchange_group)
-
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=graph_pool, stream=capture_stream):
-                self._run_decode_bucket_forward(b)
-            capture_stream.synchronize()
-            dist.barrier(group=self.exchange_group)
-            self.decode_graphs[b] = g
-
-        if (
+        has_verify = (
             self.spec_method != "none"
             and self.num_spec_tokens > 0
             and not self.runtime_config.disable_verify_graphs
-        ):
-            width = self.num_spec_tokens + 1
-            max_v_rows = min(256, self.max_step_tokens)
-            self.verify_buckets = [
-                b for b in decode_buckets if b * width <= max_v_rows
-            ]
-            for vb in self.verify_buckets:
-                rows = vb * width
-                self.token_ids_gpu[:rows].zero_()
-                self.positions_gpu[:rows].copy_(
-                    torch.arange(rows, dtype=torch.int32, device=self.device) % width
-                )
-                self.lookback_gpu[:vb].fill_(-1)
-                self.row_seq_ids_gpu[:rows].copy_(
-                    self.arange_seqs_i64[:vb, None].expand(vb, width).reshape(-1)
-                )
-                self.row_comp_slots_gpu[:rows].zero_()
-                self.swa_write_slots_gpu[:rows].zero_()
-                self.mla_write_pages_gpu[:rows].zero_()
-                self.mla_bt_gpu[:vb].zero_()
-                self.swa_bt_gpu[:vb].zero_()
+        )
+        width = self.num_spec_tokens + 1
+        max_v_rows = min(256, self.max_step_tokens)
+        self.verify_buckets = (
+            [b for b in decode_buckets if b * width <= max_v_rows] if has_verify else []
+        )
+
+        for tier in self.decode_graph_tiers:
+            tier_decode_buckets = (
+                decode_buckets
+                if tier <= 2048
+                else [b for b in (1, 2, 4, 8, 16) if b <= self.max_graph_bucket]
+            )
+            tier_dgraphs: dict[int, torch.cuda.CUDAGraph] = {}
+            for b in tier_decode_buckets:
+                self.token_ids_gpu[:b].zero_()
+                self.positions_gpu[:b].zero_()
+                self.lookback_gpu[:b].fill_(-1)
+                self.row_seq_ids_gpu[:b].copy_(self.arange_seqs_i64[:b])
+                self.row_comp_slots_gpu[:b].zero_()
+                self.swa_write_slots_gpu[:b].zero_()
+                self.mla_write_pages_gpu[:b].zero_()
+                self.mla_bt_gpu[:b].zero_()
+                self.swa_bt_gpu[:b].zero_()
 
                 with torch.cuda.stream(capture_stream):
                     for _ in range(2):
-                        vh, _ = self._forward_backbone(
-                            rows=rows,
-                            num_seqs=vb,
-                            qsl_gpu=self.verify_qsl_gpu[: vb + 1],
-                            max_seq_len_bound=self.decode_graph_max_seq_len,
-                            uniform_width=width,
-                        )
-                        self._sample_rows_into_argmax(vh, None, rows, all_ranks=True)
+                        self._run_decode_bucket_forward(b, max_seq_len_bound=tier)
                 capture_stream.synchronize()
                 dist.barrier(group=self.exchange_group)
 
-                vg = torch.cuda.CUDAGraph()
-                v_mx: torch.Tensor | None = None
-                with torch.cuda.graph(vg, pool=graph_pool, stream=capture_stream):
-                    vh, v_mx = self._forward_backbone(
-                        rows=rows,
-                        num_seqs=vb,
-                        qsl_gpu=self.verify_qsl_gpu[: vb + 1],
-                        max_seq_len_bound=self.decode_graph_max_seq_len,
-                        uniform_width=width,
-                    )
-                    self._sample_rows_into_argmax(vh, None, rows, all_ranks=True)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=graph_pool, stream=capture_stream):
+                    self._run_decode_bucket_forward(b, max_seq_len_bound=tier)
                 capture_stream.synchronize()
                 dist.barrier(group=self.exchange_group)
-                self.verify_graphs[vb] = vg
-                self.verify_graph_main_x[vb] = v_mx
+                tier_dgraphs[b] = g
+            self.decode_graphs_by_tier[tier] = tier_dgraphs
+            if tier == self.decode_graph_tiers[0]:
+                self.decode_graphs = tier_dgraphs
+
+            if has_verify:
+                tier_verify_buckets = (
+                    self.verify_buckets
+                    if tier <= 2048
+                    else [b for b in (1, 2, 4, 8) if b in self.verify_buckets]
+                )
+                tier_vgraphs: dict[int, torch.cuda.CUDAGraph] = {}
+                for vb in tier_verify_buckets:
+                    rows = vb * width
+                    self.token_ids_gpu[:rows].zero_()
+                    self.positions_gpu[:rows].copy_(
+                        torch.arange(rows, dtype=torch.int32, device=self.device) % width
+                    )
+                    self.lookback_gpu[:vb].fill_(-1)
+                    self.row_seq_ids_gpu[:rows].copy_(
+                        self.arange_seqs_i64[:vb, None].expand(vb, width).reshape(-1)
+                    )
+                    self.row_comp_slots_gpu[:rows].zero_()
+                    self.swa_write_slots_gpu[:rows].zero_()
+                    self.mla_write_pages_gpu[:rows].zero_()
+                    self.mla_bt_gpu[:vb].zero_()
+                    self.swa_bt_gpu[:vb].zero_()
+
+                    with torch.cuda.stream(capture_stream):
+                        for _ in range(2):
+                            vh, _ = self._forward_backbone(
+                                rows=rows,
+                                num_seqs=vb,
+                                qsl_gpu=self.verify_qsl_gpu[: vb + 1],
+                                max_seq_len_bound=tier,
+                                uniform_width=width,
+                            )
+                            self._sample_rows_into_argmax(vh, None, rows, all_ranks=True)
+                    capture_stream.synchronize()
+                    dist.barrier(group=self.exchange_group)
+
+                    vg = torch.cuda.CUDAGraph()
+                    v_mx: torch.Tensor | None = None
+                    with torch.cuda.graph(vg, pool=graph_pool, stream=capture_stream):
+                        vh, v_mx = self._forward_backbone(
+                            rows=rows,
+                            num_seqs=vb,
+                            qsl_gpu=self.verify_qsl_gpu[: vb + 1],
+                            max_seq_len_bound=tier,
+                            uniform_width=width,
+                        )
+                        self._sample_rows_into_argmax(vh, None, rows, all_ranks=True)
+                    capture_stream.synchronize()
+                    dist.barrier(group=self.exchange_group)
+                    tier_vgraphs[vb] = vg
+                    if vb not in self.verify_graph_main_x or self.verify_graph_main_x[vb] is None:
+                        self.verify_graph_main_x[vb] = v_mx
+                self.verify_graphs_by_tier[tier] = tier_vgraphs
+                if tier == self.decode_graph_tiers[0]:
+                    self.verify_graphs = tier_vgraphs
 
         if self.dspark_drafter is not None:
             self.dspark_drafter.capture_graphs(graph_pool, capture_stream)
@@ -3844,45 +4167,69 @@ class DeepSeekV41SailStepRunner:
         q_lens = q_start_np[1:] - q_start_np[:-1]
         max_s_len = int(seq_lens_np.max())
 
-        v_bucket = (
-            select_decode_bucket(num_seqs, self.verify_buckets[-1])
-            if self.verify_buckets and num_seqs <= self.verify_buckets[-1]
-            else 0
-        )
         is_uniform_verify = bool(
             total_tokens == num_seqs * width and np.all(q_lens == width)
         )
-        is_ragged_verify = (
+        verify_tier = 0
+        v_bucket = 0
+        is_ragged_verify = False
+        if (
             is_spec_step
-            and not is_uniform_verify
-            and v_bucket in self.verify_graphs
+            and self.verify_graphs_by_tier
             and num_sample == total_tokens
-            and self._can_use_ragged_verify_graph(
-                q_start_np=q_start_np,
-                q_lens=q_lens,
-                pos_np=pos_np,
-                seq_lens_np=seq_lens_np,
-                sample_rows_np=sample_rows_np,
-                total_tokens=total_tokens,
-                width=width,
-                max_seq_len=self.decode_graph_max_seq_len,
-                bt_width=self.bt_width,
-            )
-        )
-        use_verify_graph = (
-            is_spec_step
-            and v_bucket in self.verify_graphs
-            and num_sample == total_tokens
-            and max_s_len <= self.decode_graph_max_seq_len
-            and (is_uniform_verify or is_ragged_verify)
             and not is_sampling
-        )
-        use_decode_graph = (
-            is_decode
-            and max_s_len <= self.decode_graph_max_seq_len
-            and bool(self.decode_graphs)
-            and num_seqs <= self.max_graph_bucket
-        )
+        ):
+            for tier in self.decode_graph_tiers:
+                if max_s_len > tier:
+                    continue
+                tier_vgraphs = self.verify_graphs_by_tier.get(tier)
+                if not tier_vgraphs:
+                    continue
+                max_vb = max(tier_vgraphs)
+                if num_seqs > max_vb:
+                    continue
+                cand_vb = select_decode_bucket(num_seqs, max_vb)
+                if cand_vb not in tier_vgraphs:
+                    continue
+                if is_uniform_verify:
+                    verify_tier = tier
+                    v_bucket = cand_vb
+                    break
+                if self._can_use_ragged_verify_graph(
+                    q_start_np=q_start_np,
+                    q_lens=q_lens,
+                    pos_np=pos_np,
+                    seq_lens_np=seq_lens_np,
+                    sample_rows_np=sample_rows_np,
+                    total_tokens=total_tokens,
+                    width=width,
+                    max_seq_len=tier,
+                    bt_width=self.bt_width,
+                ):
+                    verify_tier = tier
+                    v_bucket = cand_vb
+                    is_ragged_verify = True
+                    break
+        use_verify_graph = verify_tier > 0 and v_bucket > 0
+
+        decode_tier = 0
+        decode_bucket = 0
+        if is_decode and self.decode_graphs_by_tier and num_seqs <= self.max_graph_bucket:
+            for tier in self.decode_graph_tiers:
+                if max_s_len > tier:
+                    continue
+                tier_dgraphs = self.decode_graphs_by_tier.get(tier)
+                if not tier_dgraphs:
+                    continue
+                max_db = max(tier_dgraphs)
+                if num_seqs > max_db:
+                    continue
+                cand_db = select_decode_bucket(num_seqs, max_db)
+                if cand_db in tier_dgraphs:
+                    decode_tier = tier
+                    decode_bucket = cand_db
+                    break
+        use_decode_graph = decode_tier > 0 and decode_bucket > 0
 
         self._h2d_done_event.synchronize()
         self.observer.drain_completed()
@@ -3891,7 +4238,7 @@ class DeepSeekV41SailStepRunner:
         fused_spec_ctx: _SailFusedSpecRoundContext | None = None
 
         if use_decode_graph:
-            bucket = select_decode_bucket(num_seqs, self.max_graph_bucket)
+            bucket = decode_bucket
             self.slots_cpu[:num_seqs].numpy()[:] = slot_np.astype(np.int64)
             self.slots_gpu[:num_seqs].copy_(self.slots_cpu[:num_seqs], non_blocking=True)
 
@@ -3979,7 +4326,7 @@ class DeepSeekV41SailStepRunner:
             )
             self._h2d_done_event.record()
 
-            self.decode_graphs[bucket].replay()
+            self.decode_graphs_by_tier[decode_tier][bucket].replay()
             if is_sampling:
                 local_bf16 = self.logits_bf16_buf[:num_seqs]
                 if self.lm_head_dtype == "bf16":
@@ -3989,7 +4336,7 @@ class DeepSeekV41SailStepRunner:
                         out=local_bf16,
                     )
                 else:
-                    assert self.head_weight_f32 is not None
+                    assert self.head_weight_f32 is not None and self.logits_f32_buf is not None
                     local_f32 = self.logits_f32_buf[:num_seqs]
                     torch.matmul(
                         self.decode_hidden_gpu[:num_seqs].float(),
@@ -4134,7 +4481,7 @@ class DeepSeekV41SailStepRunner:
             )
             self._h2d_done_event.record()
 
-            self.verify_graphs[v_bucket].replay()
+            self.verify_graphs_by_tier[verify_tier][v_bucket].replay()
             if use_fused_spec:
                 assert self.dspark_drafter is not None
                 self.dspark_drafter.post_verify_draft_graphs[v_bucket].replay()
@@ -4422,7 +4769,9 @@ class DeepSeekV41SailStepRunner:
         else:
             self.observer.flush_json(self.device)
         self.decode_graphs.clear()
+        self.decode_graphs_by_tier.clear()
         self.verify_graphs.clear()
+        self.verify_graphs_by_tier.clear()
         self.verify_graph_main_x.clear()
         if self.dspark_drafter is not None:
             self.dspark_drafter.close()

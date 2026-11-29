@@ -200,6 +200,8 @@ class WorkerRuntimeConfig:
     sail_ar_fuse_mhc_post: int = 0
     sail_moe_router_mode: str = "fp32"
     sail_mhc_backend: str = "legacy_2pass"
+    sail_longctx_graphs: int = 0
+    sail_ar_algo: str = "flat"
     sail_observe_path: str = ""
 
     @classmethod
@@ -412,6 +414,8 @@ class WorkerRuntimeConfig:
             sail_ar_fuse_mhc_post=sail.ar_fuse_mhc_post,
             sail_moe_router_mode=sail.moe_router_mode,
             sail_mhc_backend=sail.mhc_backend,
+            sail_longctx_graphs=sail.longctx_graphs,
+            sail_ar_algo=sail.ar_algo,
             sail_observe_path=sail.observe_path,
         )
 
@@ -471,6 +475,8 @@ class WorkerRuntimeConfig:
             ar_fuse_mhc_post=self.sail_ar_fuse_mhc_post,
             moe_router_mode=self.sail_moe_router_mode,
             mhc_backend=self.sail_mhc_backend,
+            longctx_graphs=self.sail_longctx_graphs,
+            ar_algo=self.sail_ar_algo,
             observe_path=self.sail_observe_path,
         )
 

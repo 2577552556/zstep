@@ -1357,3 +1357,140 @@ void launch_fused_mtp_ctx_kv_epilogue_bf16_cuda(
         eps);
     ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
 }
+
+void launch_indexer_candidate_blocks_cuda(
+    const float* scores_red_ptr,
+    const int32_t* positions_ptr,
+    uint32_t* cand_blk_mask_ptr,
+    int rows,
+    int compress_ratio,
+    int eff_max_c,
+    int block_size,
+    int topk_blocks,
+    int mask_words,
+    std::uintptr_t stream_handle) {
+    if (rows <= 0) return;
+    auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    indexer_candidate_blocks_kernel<<<static_cast<unsigned>(rows), 512, 0, stream>>>(
+        scores_red_ptr,
+        positions_ptr,
+        cand_blk_mask_ptr,
+        compress_ratio,
+        eff_max_c,
+        block_size,
+        topk_blocks,
+        mask_words);
+    ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_indexer_longctx_topk512_slots_cuda(
+    const float* scores_red_ptr,
+    const uint32_t* cand_blk_mask_ptr,
+    const int32_t* mla_bt_ptr,
+    const int64_t* row_seq_ids_ptr,
+    const int32_t* positions_ptr,
+    int32_t* shared_full_topk_ptr,
+    int rows,
+    int compress_ratio,
+    int lat_pp,
+    int bt_width,
+    int eff_max_c,
+    int mla_arena_base,
+    int use_cand_mask,
+    int cand_block_size,
+    int mask_words,
+    std::uintptr_t stream_handle) {
+    if (rows <= 0) return;
+    auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    indexer_longctx_topk512_slots_kernel<<<static_cast<unsigned>(rows), 512, 0, stream>>>(
+        scores_red_ptr,
+        cand_blk_mask_ptr,
+        mla_bt_ptr,
+        row_seq_ids_ptr,
+        positions_ptr,
+        shared_full_topk_ptr,
+        compress_ratio,
+        lat_pp,
+        bt_width,
+        eff_max_c,
+        mla_arena_base,
+        use_cand_mask,
+        cand_block_size,
+        mask_words);
+    ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_hier_icn_allreduce_bf16_cuda(
+    const void* input_ptr,
+    void* output_ptr,
+    uint64_t* control_ptr,
+    const std::uintptr_t* peer_ipc_ptrs,
+    std::uintptr_t abort_dev_ptr,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank,
+    int blocks,
+    int threads,
+    std::uintptr_t stream_handle) {
+    auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    hier_icn_allreduce_bf16_kernel<<<static_cast<unsigned>(blocks), static_cast<unsigned>(threads), 0, stream>>>(
+        reinterpret_cast<const uint4*>(input_ptr),
+        reinterpret_cast<uint4*>(output_ptr),
+        control_ptr,
+        peer_ipc_ptrs,
+        reinterpret_cast<const volatile uint64_t*>(abort_dev_ptr),
+        slot_stride_bytes,
+        num_vecs,
+        rank);
+    ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_ring4_icn_allreduce_bf16_cuda(
+    const void* input_ptr,
+    void* output_ptr,
+    uint64_t* control_ptr,
+    const std::uintptr_t* peer_ipc_ptrs,
+    std::uintptr_t abort_dev_ptr,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank,
+    int blocks,
+    int threads,
+    std::uintptr_t stream_handle) {
+    auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    ring4_icn_allreduce_bf16_kernel<<<static_cast<unsigned>(blocks), static_cast<unsigned>(threads), 0, stream>>>(
+        reinterpret_cast<const uint4*>(input_ptr),
+        reinterpret_cast<uint4*>(output_ptr),
+        control_ptr,
+        peer_ipc_ptrs,
+        reinterpret_cast<const volatile uint64_t*>(abort_dev_ptr),
+        slot_stride_bytes,
+        num_vecs,
+        rank);
+    ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_ring4_icn_allreduce_f32_cuda(
+    const void* input_ptr,
+    void* output_ptr,
+    uint64_t* control_ptr,
+    const std::uintptr_t* peer_ipc_ptrs,
+    std::uintptr_t abort_dev_ptr,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank,
+    int blocks,
+    int threads,
+    std::uintptr_t stream_handle) {
+    auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    ring4_icn_allreduce_f32_kernel<<<static_cast<unsigned>(blocks), static_cast<unsigned>(threads), 0, stream>>>(
+        reinterpret_cast<const uint4*>(input_ptr),
+        reinterpret_cast<uint4*>(output_ptr),
+        control_ptr,
+        peer_ipc_ptrs,
+        reinterpret_cast<const volatile uint64_t*>(abort_dev_ptr),
+        slot_stride_bytes,
+        num_vecs,
+        rank);
+    ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
+}

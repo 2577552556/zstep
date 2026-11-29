@@ -21,12 +21,17 @@ VALID_SAIL_BACKENDS = VALID_WORKER_BACKENDS
 VALID_SAIL_SPARSE_ATTN_BACKENDS = frozenset(
     {"auto", "flash_mla", "triton_tp8", "triton_splitk", "hggc_tp8"}
 )
-VALID_SAIL_MOE_PREFILL_BACKENDS = frozenset({"triton_grouped", "dequant_acblas"})
+VALID_SAIL_MOE_PREFILL_BACKENDS = frozenset(
+    {"triton_grouped", "dequant_acblas", "dequant_acblas_exact"}
+)
 VALID_SAIL_QKV_FUSION_MODES = frozenset({"separate", "fused_qkv_epilogue"})
-VALID_SAIL_ENGRAM_INDEXER_BACKENDS = frozenset({"eager_py", "fused_hggc", "fused_hggc_ozaki"})
+VALID_SAIL_ENGRAM_INDEXER_BACKENDS = frozenset(
+    {"eager_py", "fused_hggc", "fused_hggc_ozaki", "fused_hggc_ozaki_tc"}
+)
 VALID_SAIL_LM_HEAD_DTYPES = frozenset({"fp32", "bf16"})
 VALID_SAIL_MOE_ROUTER_MODES = frozenset({"fp32", "ozaki_bf16", "ozaki_fast_fp4"})
 VALID_SAIL_MHC_BACKENDS = frozenset({"legacy_2pass", "vec_1pass_ozaki"})
+VALID_SAIL_AR_ALGOS = frozenset({"flat", "ring4_icn"})
 
 _NON_POLICY_FIELDS = frozenset({"policy_path", "observe_path"})
 
@@ -64,6 +69,8 @@ class SailRuntimeConfig:
     ar_fuse_mhc_post: int = 0
     moe_router_mode: str = "fp32"
     mhc_backend: str = "legacy_2pass"
+    longctx_graphs: int = 0
+    ar_algo: str = "flat"
     observe_path: str = ""
 
     @classmethod
@@ -197,6 +204,15 @@ class SailRuntimeConfig:
                 f"Unsupported ZSTEP_SAIL_MHC_BACKEND={mhc_backend!r}; "
                 f"expected one of {sorted(VALID_SAIL_MHC_BACKENDS)}"
             )
+        longctx_graphs = _sail_int("ZSTEP_SAIL_LONGCTX_GRAPHS", "longctx_graphs", 0)
+        if longctx_graphs not in (0, 1):
+            raise ValueError("sail_longctx_graphs must be 0 or 1")
+        ar_algo = _sail_str("ZSTEP_SAIL_AR_ALGO", "ar_algo", "flat").lower()
+        if ar_algo not in VALID_SAIL_AR_ALGOS:
+            raise ValueError(
+                f"Unsupported ZSTEP_SAIL_AR_ALGO={ar_algo!r}; "
+                f"expected one of {sorted(VALID_SAIL_AR_ALGOS)}"
+            )
         observe_path = env.get("ZSTEP_SAIL_OBSERVE_PATH", "").strip()
 
         return cls(
@@ -219,6 +235,8 @@ class SailRuntimeConfig:
             ar_fuse_mhc_post=ar_fuse_mhc_post,
             moe_router_mode=moe_router_mode,
             mhc_backend=mhc_backend,
+            longctx_graphs=longctx_graphs,
+            ar_algo=ar_algo,
             observe_path=observe_path,
         )
 
@@ -234,5 +252,6 @@ class SailRuntimeConfig:
             f"head={self.lm_head_dtype}) "
             f"sail_v4=(fmp={self.ar_fuse_mhc_post},"
             f"rtr={self.moe_router_mode},"
-            f"mhc_bk={self.mhc_backend})"
+            f"mhc_bk={self.mhc_backend}) "
+            f"sail_v5=(lcg={self.longctx_graphs},ar_algo={self.ar_algo})"
         )
