@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import shlex
 import sys
-from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -26,10 +26,26 @@ if str(WORKER_DIR) not in sys.path:
 
 from zstep_worker.env_config import WorkerRuntimeConfig  # noqa: E402
 from zstep_worker.sail_config import SailRuntimeConfig  # noqa: E402
+from zstep_worker.sm120_config import Sm120RuntimeConfig  # noqa: E402
 
 SAIL_POLICY_TO_ENV: dict[str, str] = SailRuntimeConfig.policy_env_map()
-
-SAIL_POLICY_METADATA_KEYS: frozenset[str] = frozenset({"version"})
+SM120_POLICY_TO_ENV: dict[str, str] = {
+    **Sm120RuntimeConfig.policy_env_map(),
+    "shm_enable_pxb_p2p": "ZSTEP_SHM_ENABLE_PXB_P2P",
+    "shm_pxb_bfp_mode": "ZSTEP_SHM_ENABLE_PXB_BFP",
+    "shm_max_ar_numel": "ZSTEP_SHM_MAX_AR_NUMEL",
+    "shm_max_ag_numel": "ZSTEP_SHM_MAX_AG_NUMEL",
+    "kv_dram_codec": "ZSTEP_KV_DRAM_CODEC",
+    "enable_vmm_peer_arena": "ZSTEP_ENABLE_VMM_PEER_ARENA",
+}
+POLICY_METADATA_KEYS: frozenset[str] = frozenset(
+    {"version", "precision_track", "sm120_nvfp4_attention_enabled"}
+)
+SAIL_POLICY_METADATA_KEYS: frozenset[str] = POLICY_METADATA_KEYS
+ALLOWED_SM120_RAW_ENV_KEYS: frozenset[str] = frozenset(SM120_POLICY_TO_ENV.values()) | {
+    "PRIMS_FMHA_ENABLE_CROSS_TILE_SCORE_RECYCLING",
+    "FLASHINFER_NVFP4_ATTN_LEGACY_PREPROCESS",
+}
 
 BACKEND_DOCKERFILE: dict[str, str] = {
     "sm120": "deploy/docker/Dockerfile.sm120",
@@ -40,10 +56,14 @@ BACKEND_DOCKERFILE: dict[str, str] = {
 def policy_to_env_map(
     backend: str,
     policy_path: Path | None,
+    *,
+    allow_calibrated_lossy: bool = False,
 ) -> dict[str, str]:
     """Validate policy JSON (if provided) and return ``ZSTEP_*`` env mapping."""
     if backend not in BACKEND_DOCKERFILE:
-        raise ValueError(f"Unsupported backend {backend!r}; expected one of {sorted(BACKEND_DOCKERFILE)}")
+        raise ValueError(
+            f"Unsupported backend {backend!r}; expected one of {sorted(BACKEND_DOCKERFILE)}"
+        )
 
     env_map: dict[str, str] = {
         "ZSTEP_BACKEND": "sm120" if backend == "sm120" else "sail",
@@ -56,22 +76,46 @@ def policy_to_env_map(
     if not isinstance(raw, dict):
         raise ValueError(f"Policy file {policy_path} must contain a JSON object")
 
+    declared_track = str(raw.get("precision_track", "lossless")).strip().lower()
+    if (
+        declared_track == "calibrated_lossy"
+        or bool(raw.get("sm120_nvfp4_attention_enabled", False))
+    ) and not allow_calibrated_lossy:
+        raise ValueError(
+            f"Policy {policy_path} targets calibrated_lossy precision; "
+            "pass allow_calibrated_lossy=True (--allow-calibrated-lossy) explicitly"
+        )
+
     if backend == "sail":
         unknown = sorted(
-            k for k in raw if k not in SAIL_POLICY_TO_ENV and k not in SAIL_POLICY_METADATA_KEYS
+            k for k in raw if k not in SAIL_POLICY_TO_ENV and k not in POLICY_METADATA_KEYS
         )
         if unknown:
             raise ValueError(f"Unknown SAIL policy keys: {unknown}")
         for key, env_key in SAIL_POLICY_TO_ENV.items():
-            if key in raw:
-                env_map[env_key] = str(raw[key])
+            if key in raw and raw[key] is not None:
+                val = raw[key]
+                env_map[env_key] = str(int(val)) if isinstance(val, bool) else str(val)
     else:
+        unknown = sorted(
+            k
+            for k in raw
+            if k not in SM120_POLICY_TO_ENV
+            and k not in ALLOWED_SM120_RAW_ENV_KEYS
+            and k not in POLICY_METADATA_KEYS
+        )
+        if unknown:
+            raise ValueError(f"Unknown SM120 policy keys: {unknown}")
         for key, val in raw.items():
-            env_key = key if key.startswith("ZSTEP_") else f"ZSTEP_{key.upper()}"
-            env_map[env_key] = str(val)
+            if key in POLICY_METADATA_KEYS or val is None:
+                continue
+            env_key = SM120_POLICY_TO_ENV.get(key, key)
+            env_map[env_key] = str(int(val)) if isinstance(val, bool) else str(val)
 
     # Validate the resulting env map against zstep's trusted env_config parser.
-    WorkerRuntimeConfig.from_env(env_map)
+    cfg = WorkerRuntimeConfig.from_env(env_map)
+    if backend == "sm120":
+        cfg.apply_flashinfer_attention_env(env_map)
     return env_map
 
 
@@ -91,8 +135,13 @@ def export_bundle(
     enable_prefix_caching: bool = True,
     replicas: int = 1,
     base_image: str | None = None,
+    allow_calibrated_lossy: bool = False,
 ) -> dict[str, Path]:
-    env_map = policy_to_env_map(backend, policy_path)
+    env_map = policy_to_env_map(
+        backend,
+        policy_path,
+        allow_calibrated_lossy=allow_calibrated_lossy,
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Write policy.env
@@ -125,6 +174,7 @@ def export_bundle(
         "replicas": replicas,
         "docker_image": image,
         "hardware_backend": backend,
+        "precision_track": "calibrated_lossy" if allow_calibrated_lossy else "lossless",
         "extra_args": extra_args,
         "env": env_map,
     }
@@ -162,21 +212,40 @@ def export_bundle(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Export zstep Docker + Nebula deployment bundle.")
+    parser = argparse.ArgumentParser(
+        description="Export zstep Docker + Nebula deployment bundle."
+    )
     parser.add_argument("--backend", required=True, choices=sorted(BACKEND_DOCKERFILE))
-    parser.add_argument("--image", required=True, help="Target Docker image tag, e.g. zstep:sail-gen3")
+    parser.add_argument(
+        "--image", required=True, help="Target Docker image tag, e.g. zstep:sail-gen3"
+    )
     parser.add_argument("--model-uid", required=True, help="Nebula model UID")
-    parser.add_argument("--model-dir", required=True, help="Model path inside /model or host mount")
-    parser.add_argument("--output", required=True, type=Path, help="Output bundle directory")
-    parser.add_argument("--policy", type=Path, default=None, help="Optional Evolith approved policy JSON")
+    parser.add_argument(
+        "--model-dir", required=True, help="Model path inside /model or host mount"
+    )
+    parser.add_argument(
+        "--output", required=True, type=Path, help="Output bundle directory"
+    )
+    parser.add_argument(
+        "--policy", type=Path, default=None, help="Optional Evolith approved policy JSON"
+    )
     parser.add_argument("--world-size", type=int, default=8)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.88)
     parser.add_argument("--max-seqs", type=int, default=64)
-    parser.add_argument("--speculative-method", default="none", choices=["none", "dspark", "mtp", "ngram"])
+    parser.add_argument(
+        "--speculative-method",
+        default="none",
+        choices=["none", "dspark", "mtp", "ngram"],
+    )
     parser.add_argument("--num-speculative-tokens", type=int, default=0)
     parser.add_argument("--no-prefix-caching", action="store_true")
     parser.add_argument("--replicas", type=int, default=1)
     parser.add_argument("--base-image", default=None)
+    parser.add_argument(
+        "--allow-calibrated-lossy",
+        action="store_true",
+        help="Explicitly allow exporting calibrated_lossy policies (e.g. NVFP4 attention).",
+    )
     args = parser.parse_args(argv)
 
     written = export_bundle(
@@ -194,6 +263,7 @@ def main(argv: list[str] | None = None) -> int:
         enable_prefix_caching=not args.no_prefix_caching,
         replicas=args.replicas,
         base_image=args.base_image,
+        allow_calibrated_lossy=args.allow_calibrated_lossy,
     )
     print(json.dumps({k: str(v) for k, v in written.items()}, indent=2))
     return 0

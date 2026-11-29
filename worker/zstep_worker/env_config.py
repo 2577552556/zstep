@@ -3,14 +3,14 @@
 
 """Centralized, typed parser for `ZSTEP_*` worker runtime environment variables.
 
-Every runtime knob read during worker startup, P2P probing, or SM120 kernel setup
-is declared and validated here so effective values can be logged once at startup
-and audited without grepping scattered `os.environ.get(...)` calls.
+Every runtime knob read during worker startup, P2P probing, or SM120/SAIL kernel setup
+is declared and validated here (and in `sm120_config` / `sail_config`) so effective
+values can be logged once at startup and audited without scattered `os.environ` reads.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 import os
 
@@ -23,21 +23,22 @@ from zstep_worker.sail_config import (
     VALID_SAIL_MOE_ROUTER_MODES as VALID_SAIL_MOE_ROUTER_MODES,
     VALID_SAIL_QKV_FUSION_MODES as VALID_SAIL_QKV_FUSION_MODES,
     VALID_SAIL_SPARSE_ATTN_BACKENDS as VALID_SAIL_SPARSE_ATTN_BACKENDS,
+    VALID_WORKER_BACKENDS as VALID_WORKER_BACKENDS,
     SailRuntimeConfig as SailRuntimeConfig,
+)
+from zstep_worker.sm120_config import (
+    VALID_NVFP4_ACT_MODES as VALID_NVFP4_ACT_MODES,
+    VALID_QWEN_GDN_DECODE_MODES as VALID_QWEN_GDN_DECODE_MODES,
+    Sm120RuntimeConfig as Sm120RuntimeConfig,
+    parse_qwen_fused_gdn_enabled as parse_qwen_fused_gdn_enabled,
+    parse_qwen_gdn_decode_mode as parse_qwen_gdn_decode_mode,
 )
 
 VALID_SPEC_METHODS: frozenset[str] = frozenset({"none", "ngram", "dspark", "mtp"})
 VALID_P2P_MODES: frozenset[str] = frozenset(
     {"auto", "0", "off", "false", "disable", "disabled", "force"}
 )
-VALID_QWEN_GDN_DECODE_MODES: tuple[str, ...] = (
-    "auto",
-    "cluster2",
-    "split_2op",
-    "split_3op",
-)
 VALID_KV_DRAM_CODECS: frozenset[str] = frozenset({"none", "rans_gpu", "lossless"})
-VALID_NVFP4_ACT_MODES: frozenset[str] = frozenset({"a4", "a8"})
 DEFAULT_MIN_PXB_BI_GBPS: float = 25.0
 
 
@@ -96,23 +97,6 @@ def env_float(
     return float(raw.strip())
 
 
-def parse_qwen_fused_gdn_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """Return whether `ZSTEP_QWEN_ENABLE_FUSED_GDN` is enabled (default `True`)."""
-    return env_flag("ZSTEP_QWEN_ENABLE_FUSED_GDN", default=True, environ=environ)
-
-
-def parse_qwen_gdn_decode_mode(environ: Mapping[str, str] | None = None) -> str:
-    """Parse and validate `ZSTEP_QWEN_GDN_DECODE_MODE`."""
-    env = os.environ if environ is None else environ
-    mode_cfg = env.get("ZSTEP_QWEN_GDN_DECODE_MODE", "auto").strip() or "auto"
-    if mode_cfg not in VALID_QWEN_GDN_DECODE_MODES:
-        raise ValueError(
-            f"Unsupported ZSTEP_QWEN_GDN_DECODE_MODE={mode_cfg!r}; "
-            f"expected one of {VALID_QWEN_GDN_DECODE_MODES!r}"
-        )
-    return mode_cfg
-
-
 def parse_pxb_bfp_mode(environ: Mapping[str, str] | None = None) -> int:
     """Parse `ZSTEP_SHM_ENABLE_PXB_BFP` (`0`/`off`, `1`/`on` hybrid, or `2` Stage-1-only)."""
     env = os.environ if environ is None else environ
@@ -160,7 +144,8 @@ class WorkerRuntimeConfig:
     shm_max_ar_numel: int | None = None
     shm_max_ag_numel: int | None = None
 
-    # SM120 / `b12x` / DeepSeek-V4.1
+    # SM120 / `b12x` / DeepSeek-V4.1 / FlashInfer Attention
+    sm120_policy_path: str = ""
     enable_b12x: bool = True
     explicit_enable_b12x: bool = False
     require_b12x: bool = False
@@ -185,6 +170,9 @@ class WorkerRuntimeConfig:
     b12x_cache_dir: str | None = None
     b12x_autotune: bool = True
     nvfp4_act_mode: str = "a4"
+    sm120_fp8_fmha_zero_c_qk: bool = True
+    sm120_fp8_fmha_score_recycling: bool = False
+    sm120_nvfp4_legacy_preprocess: bool = False
 
     # Qwen3.5 Gated DeltaNet
     qwen_enable_fused_gdn: bool = True
@@ -295,34 +283,6 @@ class WorkerRuntimeConfig:
                 f"ZSTEP_SHM_MAX_AG_NUMEL must be >= 0 (got {shm_max_ag_numel})"
             )
 
-        prefill_tbo_min_tokens = env_int(
-            "ZSTEP_PREFILL_TBO_MIN_TOKENS", 6144, environ=env
-        )
-        explicit_prefill_tbo_min_tokens = bool(
-            env.get("ZSTEP_PREFILL_TBO_MIN_TOKENS", "").strip()
-        )
-        if prefill_tbo_min_tokens < 0:
-            raise ValueError(
-                "ZSTEP_PREFILL_TBO_MIN_TOKENS must be >= 0 "
-                f"(got {prefill_tbo_min_tokens})"
-            )
-        prefill_tbo_min_ctx = env_int(
-            "ZSTEP_PREFILL_TBO_MIN_CTX", 0, environ=env
-        )
-        if prefill_tbo_min_ctx < 0:
-            raise ValueError(
-                "ZSTEP_PREFILL_TBO_MIN_CTX must be >= 0 "
-                f"(got {prefill_tbo_min_ctx})"
-            )
-        prefill_tbo_ar_blocks = env_int(
-            "ZSTEP_PREFILL_TBO_AR_BLOCKS", 24, environ=env
-        )
-        if not 1 <= prefill_tbo_ar_blocks <= 64:
-            raise ValueError(
-                "ZSTEP_PREFILL_TBO_AR_BLOCKS must be in 1..=64 "
-                f"(got {prefill_tbo_ar_blocks})"
-            )
-
         pipeline_parallel_size = env_int(
             "ZSTEP_PIPELINE_PARALLEL_SIZE", 1, environ=env
         )
@@ -361,27 +321,13 @@ class WorkerRuntimeConfig:
                 f"(got {dspark_conf_threshold})"
             )
 
-        raw_cache_dir = env.get("ZSTEP_B12X_CACHE_DIR")
-        b12x_cache_dir = (
-            raw_cache_dir.strip()
-            if raw_cache_dir is not None and raw_cache_dir.strip()
-            else None
-        )
-        nvfp4_act_mode = (
-            env.get("ZSTEP_NVFP4_ACT_MODE", "a4").strip().lower() or "a4"
-        )
-        if nvfp4_act_mode not in VALID_NVFP4_ACT_MODES:
-            raise ValueError(
-                f"Unsupported ZSTEP_NVFP4_ACT_MODE={nvfp4_act_mode!r}; "
-                f"expected one of {sorted(VALID_NVFP4_ACT_MODES)}"
-            )
-
         backend = env.get("ZSTEP_BACKEND", "auto").strip().lower() or "auto"
-        if backend not in VALID_SAIL_BACKENDS:
+        if backend not in VALID_WORKER_BACKENDS:
             raise ValueError(
                 f"Unsupported ZSTEP_BACKEND={backend!r}; "
-                f"expected one of {sorted(VALID_SAIL_BACKENDS)}"
+                f"expected one of {sorted(VALID_WORKER_BACKENDS)}"
             )
+        sm120 = Sm120RuntimeConfig.from_env(env)
         sail = SailRuntimeConfig.from_env(env)
 
         return cls(
@@ -414,50 +360,36 @@ class WorkerRuntimeConfig:
             shm_pxb_bfp_mode=parse_pxb_bfp_mode(env),
             shm_max_ar_numel=shm_max_ar_numel,
             shm_max_ag_numel=shm_max_ag_numel,
-            enable_b12x=env_flag("ZSTEP_ENABLE_B12X", default=True, environ=env),
-            explicit_enable_b12x="ZSTEP_ENABLE_B12X" in env,
-            require_b12x=env_flag("ZSTEP_REQUIRE_B12X", default=False, environ=env),
-            require_sm120_exp=env_flag(
-                "ZSTEP_REQUIRE_SM120_EXP", default=False, environ=env
-            ),
-            enable_sm120_dsa_decode=env_flag(
-                "ZSTEP_ENABLE_SM120_DSA_DECODE", default=True, environ=env
-            ),
-            enable_sm120_candidate_mqa=env_flag(
-                "ZSTEP_ENABLE_SM120_CANDIDATE_MQA", default=True, environ=env
-            ),
-            enable_topk_canon=env_flag(
-                "ZSTEP_ENABLE_TOPK_CANON", default=True, environ=env
-            ),
-            enable_sm12x_mega_gate=env_flag(
-                "ZSTEP_ENABLE_SM12X_MEGA_GATE", default=True, environ=env
-            ),
-            mega_gate_min_tokens=env_int(
-                "ZSTEP_MEGA_GATE_MIN_TOKENS", 1, environ=env
-            ),
-            mega_gate_enable_pdl=env_flag(
-                "ZSTEP_MEGA_GATE_ENABLE_PDL", default=False, environ=env
-            ),
-            enable_sm120_mhc_overlap=env_flag(
-                "ZSTEP_ENABLE_SM120_MHC_OVERLAP", default=True, environ=env
-            ),
-            enable_sm120_fuse_mhc_ar=env_flag(
-                "ZSTEP_ENABLE_SM120_FUSE_MHC_AR", default=True, environ=env
-            ),
-            prefill_tbo_min_tokens=prefill_tbo_min_tokens,
-            explicit_prefill_tbo_min_tokens=explicit_prefill_tbo_min_tokens,
-            prefill_tbo_min_ctx=prefill_tbo_min_ctx,
-            prefill_tbo_ar_blocks=prefill_tbo_ar_blocks,
+            sm120_policy_path=sm120.policy_path,
+            enable_b12x=sm120.enable_b12x,
+            explicit_enable_b12x=sm120.explicit_enable_b12x,
+            require_b12x=sm120.require_b12x,
+            require_sm120_exp=sm120.require_sm120_exp,
+            enable_sm120_dsa_decode=sm120.enable_sm120_dsa_decode,
+            enable_sm120_candidate_mqa=sm120.enable_sm120_candidate_mqa,
+            enable_topk_canon=sm120.enable_topk_canon,
+            enable_sm12x_mega_gate=sm120.enable_sm12x_mega_gate,
+            mega_gate_min_tokens=sm120.mega_gate_min_tokens,
+            mega_gate_enable_pdl=sm120.mega_gate_enable_pdl,
+            enable_sm120_mhc_overlap=sm120.enable_sm120_mhc_overlap,
+            enable_sm120_fuse_mhc_ar=sm120.enable_sm120_fuse_mhc_ar,
+            prefill_tbo_min_tokens=sm120.prefill_tbo_min_tokens,
+            explicit_prefill_tbo_min_tokens=sm120.explicit_prefill_tbo_min_tokens,
+            prefill_tbo_min_ctx=sm120.prefill_tbo_min_ctx,
+            prefill_tbo_ar_blocks=sm120.prefill_tbo_ar_blocks,
             pipeline_parallel_size=pipeline_parallel_size,
             pp_prefill_microbatches=pp_prefill_microbatches,
             pp_engram_gpu_layers=pp_engram_gpu_layers,
             engram_gpu_layers=engram_gpu_layers,
-            b12x_compat_dir=env.get("ZSTEP_B12X_COMPAT_DIR", "").strip(),
-            b12x_cache_dir=b12x_cache_dir,
-            b12x_autotune=env_flag("ZSTEP_B12X_AUTOTUNE", default=True, environ=env),
-            nvfp4_act_mode=nvfp4_act_mode,
-            qwen_enable_fused_gdn=parse_qwen_fused_gdn_enabled(env),
-            qwen_gdn_decode_mode=parse_qwen_gdn_decode_mode(env),
+            b12x_compat_dir=sm120.b12x_compat_dir,
+            b12x_cache_dir=sm120.b12x_cache_dir,
+            b12x_autotune=sm120.b12x_autotune,
+            nvfp4_act_mode=sm120.nvfp4_act_mode,
+            sm120_fp8_fmha_zero_c_qk=sm120.fp8_fmha_zero_c_qk,
+            sm120_fp8_fmha_score_recycling=sm120.fp8_fmha_score_recycling,
+            sm120_nvfp4_legacy_preprocess=sm120.nvfp4_legacy_preprocess,
+            qwen_enable_fused_gdn=sm120.qwen_enable_fused_gdn,
+            qwen_gdn_decode_mode=sm120.qwen_gdn_decode_mode,
             backend=backend,
             sail_policy_path=sail.policy_path,
             sail_ar_blocks=sail.ar_blocks,
@@ -479,6 +411,38 @@ class WorkerRuntimeConfig:
             sail_moe_router_mode=sail.moe_router_mode,
             sail_mhc_backend=sail.mhc_backend,
             sail_observe_path=sail.observe_path,
+        )
+
+    @property
+    def sm120(self) -> Sm120RuntimeConfig:
+        """Structured view of SM120 backend runtime settings."""
+        return Sm120RuntimeConfig(
+            policy_path=self.sm120_policy_path,
+            enable_b12x=self.enable_b12x,
+            explicit_enable_b12x=self.explicit_enable_b12x,
+            require_b12x=self.require_b12x,
+            require_sm120_exp=self.require_sm120_exp,
+            enable_sm120_dsa_decode=self.enable_sm120_dsa_decode,
+            enable_sm120_candidate_mqa=self.enable_sm120_candidate_mqa,
+            enable_topk_canon=self.enable_topk_canon,
+            enable_sm12x_mega_gate=self.enable_sm12x_mega_gate,
+            mega_gate_min_tokens=self.mega_gate_min_tokens,
+            mega_gate_enable_pdl=self.mega_gate_enable_pdl,
+            enable_sm120_mhc_overlap=self.enable_sm120_mhc_overlap,
+            enable_sm120_fuse_mhc_ar=self.enable_sm120_fuse_mhc_ar,
+            prefill_tbo_min_tokens=self.prefill_tbo_min_tokens,
+            explicit_prefill_tbo_min_tokens=self.explicit_prefill_tbo_min_tokens,
+            prefill_tbo_min_ctx=self.prefill_tbo_min_ctx,
+            prefill_tbo_ar_blocks=self.prefill_tbo_ar_blocks,
+            b12x_compat_dir=self.b12x_compat_dir,
+            b12x_cache_dir=self.b12x_cache_dir,
+            b12x_autotune=self.b12x_autotune,
+            nvfp4_act_mode=self.nvfp4_act_mode,
+            qwen_enable_fused_gdn=self.qwen_enable_fused_gdn,
+            qwen_gdn_decode_mode=self.qwen_gdn_decode_mode,
+            fp8_fmha_zero_c_qk=self.sm120_fp8_fmha_zero_c_qk,
+            fp8_fmha_score_recycling=self.sm120_fp8_fmha_score_recycling,
+            nvfp4_legacy_preprocess=self.sm120_nvfp4_legacy_preprocess,
         )
 
     @property
@@ -507,6 +471,21 @@ class WorkerRuntimeConfig:
             observe_path=self.sail_observe_path,
         )
 
+    def is_sail_backend(self, device_capability: tuple[int, int] | None = None) -> bool:
+        """Resolve whether the worker targets T-Head SAIL (`True`) or CUDA/SM120 (`False`)."""
+        if self.backend == "sail":
+            return True
+        if self.backend in ("cuda", "sm120"):
+            return False
+        if device_capability is not None:
+            return device_capability != (12, 0)
+        return False
+
+    def apply_flashinfer_attention_env(
+        self, environ: MutableMapping[str, str] | None = None
+    ) -> None:
+        self.sm120.apply_flashinfer_attention_env(environ)
+
     def effective_shm_max_ar_numel(self, default_numel: int) -> int:
         return default_numel if self.shm_max_ar_numel is None else self.shm_max_ar_numel
 
@@ -528,6 +507,7 @@ class WorkerRuntimeConfig:
             f"dsa_decode={int(self.enable_sm120_dsa_decode)} "
             f"mega_gate={int(self.enable_sm12x_mega_gate)}(min_m={self.mega_gate_min_tokens},pdl={int(self.mega_gate_enable_pdl)}) "
             f"mhc_overlap={int(self.enable_sm120_mhc_overlap)}(fuse_ar={int(self.enable_sm120_fuse_mhc_ar)}) "
+            f"sm120_attn=(zero_c={int(self.sm120_fp8_fmha_zero_c_qk)},recycle={int(self.sm120_fp8_fmha_score_recycling)},nvfp4_leg={int(self.sm120_nvfp4_legacy_preprocess)}) "
             f"qwen_gdn={int(self.qwen_enable_fused_gdn)}:{self.qwen_gdn_decode_mode} "
             f"verify_graphs={int(not self.disable_verify_graphs)} "
             f"draft_graphs={int(not self.disable_draft_graphs)} "
