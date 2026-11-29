@@ -67,7 +67,7 @@ def get_sail_ops_extension():
     global _SAIL_EXT
     if _SAIL_EXT is None:
         _SAIL_EXT = load_inline(
-            name="zstep_sail_ops_v8_ext",
+            name="zstep_sail_ops_v10_ext",
             cpp_sources=[_CPP_SOURCE],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
@@ -81,6 +81,9 @@ def get_sail_ops_extension():
                 "launch_icn_allreduce_bf16",
                 "launch_icn_allreduce_mhc_post_bf16",
                 "launch_icn_allreduce_f32",
+                "launch_hier_icn_allreduce_bf16",
+                "launch_ring4_icn_allreduce_bf16",
+                "launch_ring4_icn_allreduce_f32",
                 "launch_icn_allgather_bf16",
                 "launch_local_top2_bf16",
                 "launch_icn_tp8_top2_gather",
@@ -119,6 +122,8 @@ def get_sail_ops_extension():
                 "launch_compressor_cr2_fused",
                 "launch_indexer_paged_score_bf16",
                 "launch_indexer_topk512_slots",
+                "launch_indexer_candidate_blocks",
+                "launch_indexer_longctx_topk512_slots",
                 "launch_sparse_attn_tp8_bf16",
                 "launch_sparse_attn_tp8_reduce",
                 "launch_dspark_sail_verify_prep",
@@ -149,6 +154,7 @@ class PpuIcnCollectives:
         threads: int = 256,
         oneshot_max_bytes: int = 131072,
         pccl_min_bytes: int = 4194304,
+        ar_algo: str = "flat",
         max_bf16_ar_elements: int = 1024 * 8192,
         max_f32_ar_elements: int = 64 * 16384,
         max_bf16_ag_input_elements: int = 256 * 16160,
@@ -173,6 +179,8 @@ class PpuIcnCollectives:
         self.threads: int = threads
         self.oneshot_max_bytes: int = oneshot_max_bytes
         self.pccl_min_bytes: int = pccl_min_bytes
+        self.ar_algo: str = ar_algo if (ar_algo == "ring4_icn" and world_size == 8) else "flat"
+        self.use_ring4_icn: bool = self.ar_algo == "ring4_icn"
         self.max_bf16_ar_elements: int = _align_up(max_bf16_ar_elements, 64)
         self.max_f32_ar_elements: int = _align_up(max_f32_ar_elements, 64)
         self.max_bf16_ag_input_elements: int = _align_up(max_bf16_ag_input_elements, 64)
@@ -194,16 +202,21 @@ class PpuIcnCollectives:
         self.pccl_ar_calls: int = 0
 
         # Compute non-overlapping region offsets inside each rank's HBM IPC allocation:
-        # Each AR slot holds 2 * MAX_RANKS rank inboxes (phase 0 + phase 1).
+        # In `ring4_icn` mode, large BF16/FP32 regions only need 5x / 3x inbox stride (14 disjoint
+        # per-block ring buffers), saving > 2 GiB HBM/PPU while isolating small/med/large rings!
         bf16_inbox = _align_up(self.max_bf16_ar_elements * 2, 4096)
-        self.bf16_ar_slot_stride: int = 2 * MAX_RANKS * bf16_inbox
+        self.bf16_ar_slot_stride: int = (
+            5 * bf16_inbox if self.use_ring4_icn else 2 * MAX_RANKS * bf16_inbox
+        )
         self.bf16_ar_region_off: int = 0
         bf16_ar_bytes = _align_up(
             IPC_REGION_HEADER_BYTES + NUM_RING_SLOTS * self.bf16_ar_slot_stride, 65536
         )
 
         f32_inbox = _align_up(self.max_f32_ar_elements * 4, 4096)
-        self.f32_ar_slot_stride: int = 2 * MAX_RANKS * f32_inbox
+        self.f32_ar_slot_stride: int = (
+            3 * f32_inbox if self.use_ring4_icn else 2 * MAX_RANKS * f32_inbox
+        )
         self.f32_ar_region_off: int = bf16_ar_bytes
         f32_ar_bytes = _align_up(
             IPC_REGION_HEADER_BYTES + NUM_RING_SLOTS * self.f32_ar_slot_stride, 65536
@@ -232,7 +245,35 @@ class PpuIcnCollectives:
         )
         self.small_blocks: int = min(self.blocks, 8)
         self.small_threads: int = min(self.threads, 256)
-        self.total_ipc_bytes: int = self.bf16_small_ar_region_off + bf16_small_ar_bytes
+        next_off = self.bf16_small_ar_region_off + bf16_small_ar_bytes
+
+        # Dedicated isolated 4-slot medium BF16 (`<= 512 KiB`, 2x4 Hier ICN) & small FP32 (`<= 256 KiB`)
+        self.med_ar_max_bytes: int = 524288
+        self.f32_small_ar_max_bytes: int = 262144
+        self.ring4_blocks: int = 24
+        self.ring4_threads: int = 512
+        if self.use_ring4_icn:
+            med_inbox = _align_up(self.med_ar_max_bytes, 4096)
+            self.bf16_med_ar_slot_stride: int = 2 * MAX_RANKS * med_inbox
+            self.bf16_med_ar_region_off: int = next_off
+            bf16_med_ar_bytes = _align_up(
+                IPC_REGION_HEADER_BYTES + NUM_RING_SLOTS * self.bf16_med_ar_slot_stride, 65536
+            )
+            next_off += bf16_med_ar_bytes
+
+            f32_small_inbox = _align_up(self.f32_small_ar_max_bytes, 4096)
+            self.f32_small_ar_slot_stride: int = 2 * MAX_RANKS * f32_small_inbox
+            self.f32_small_ar_region_off: int = next_off
+            f32_small_ar_bytes = _align_up(
+                IPC_REGION_HEADER_BYTES + NUM_RING_SLOTS * self.f32_small_ar_slot_stride, 65536
+            )
+            next_off += f32_small_ar_bytes
+        else:
+            self.bf16_med_ar_slot_stride = 0
+            self.bf16_med_ar_region_off = 0
+            self.f32_small_ar_slot_stride = 0
+            self.f32_small_ar_region_off = 0
+        self.total_ipc_bytes: int = next_off
 
         try:
             self._init_abort_shm()
@@ -243,7 +284,13 @@ class PpuIcnCollectives:
             self.bf16_small_ar_control: torch.Tensor = torch.zeros(
                 MAX_BLOCKS, dtype=torch.int64, device=device
             )
+            self.bf16_med_ar_control: torch.Tensor = torch.zeros(
+                MAX_BLOCKS, dtype=torch.int64, device=device
+            )
             self.f32_ar_control: torch.Tensor = torch.zeros(
+                MAX_BLOCKS, dtype=torch.int64, device=device
+            )
+            self.f32_small_ar_control: torch.Tensor = torch.zeros(
                 MAX_BLOCKS, dtype=torch.int64, device=device
             )
             self.bf16_ag_control: torch.Tensor = torch.zeros(
@@ -332,6 +379,16 @@ class PpuIcnCollectives:
         self.f32_ar_peer_ptrs: torch.Tensor = _pinned_i64(
             [p + self.bf16_ar_region_off * 0 + self.f32_ar_region_off for p in base_ptrs]
         )
+        if self.use_ring4_icn:
+            self.bf16_med_ar_peer_ptrs: torch.Tensor = _pinned_i64(
+                [p + self.bf16_med_ar_region_off for p in base_ptrs]
+            )
+            self.f32_small_ar_peer_ptrs: torch.Tensor = _pinned_i64(
+                [p + self.f32_small_ar_region_off for p in base_ptrs]
+            )
+        else:
+            self.bf16_med_ar_peer_ptrs = self.bf16_ar_peer_ptrs
+            self.f32_small_ar_peer_ptrs = self.f32_ar_peer_ptrs
         self.bf16_ag_peer_ptrs: torch.Tensor = _pinned_i64(
             [p + self.bf16_ag_region_off for p in base_ptrs]
         )
@@ -379,6 +436,70 @@ class PpuIcnCollectives:
                 f"{self.max_bf16_ar_elements} without PCCL fallback"
             )
         stream_handle = cur_stream.cuda_stream
+        if self.use_ring4_icn:
+            if nbytes <= self.small_ar_max_bytes:
+                self._ext.launch_icn_allreduce_bf16(
+                    input_,
+                    out,
+                    self.bf16_small_ar_control,
+                    self.bf16_small_ar_peer_ptrs,
+                    self._abort_dev_ptr,
+                    self.bf16_small_ar_slot_stride,
+                    self.small_ar_max_bytes,
+                    self.rank,
+                    self.world_size,
+                    self.small_blocks,
+                    self.small_threads,
+                    stream_handle,
+                )
+            elif nbytes <= self.med_ar_max_bytes and (numel & 7) == 0:
+                self._ext.launch_hier_icn_allreduce_bf16(
+                    input_,
+                    out,
+                    self.bf16_med_ar_control,
+                    self.bf16_med_ar_peer_ptrs,
+                    self._abort_dev_ptr,
+                    self.bf16_med_ar_slot_stride,
+                    self.rank,
+                    self.blocks,
+                    self.threads,
+                    stream_handle,
+                )
+            elif (numel & 7) == 0 and (numel >> 3) >= 192:
+                self._ext.launch_ring4_icn_allreduce_bf16(
+                    input_,
+                    out,
+                    self.bf16_ar_control,
+                    self.bf16_ar_peer_ptrs,
+                    self._abort_dev_ptr,
+                    self.bf16_ar_slot_stride,
+                    self.rank,
+                    self.ring4_blocks,
+                    self.ring4_threads,
+                    stream_handle,
+                )
+            else:
+                flat_in = input_.reshape(-1)
+                flat_out = out.reshape(-1)
+                step_el = self.small_ar_max_bytes // 2
+                for lo in range(0, numel, step_el):
+                    hi = min(numel, lo + step_el)
+                    self._ext.launch_icn_allreduce_bf16(
+                        flat_in[lo:hi],
+                        flat_out[lo:hi],
+                        self.bf16_small_ar_control,
+                        self.bf16_small_ar_peer_ptrs,
+                        self._abort_dev_ptr,
+                        self.bf16_small_ar_slot_stride,
+                        self.small_ar_max_bytes,
+                        self.rank,
+                        self.world_size,
+                        self.small_blocks,
+                        self.small_threads,
+                        stream_handle,
+                    )
+            self.icn_bf16_ar_calls += 1
+            return out
         self._ext.launch_icn_allreduce_bf16(
             input_,
             out,
@@ -434,7 +555,11 @@ class PpuIcnCollectives:
                 red, residual, post_mix, comb_mix, out, stream_handle | 1
             )
             return out
-        if nbytes > self.oneshot_max_bytes or numel > self.max_bf16_ar_elements:
+        if (
+            nbytes > self.oneshot_max_bytes
+            or numel > self.max_bf16_ar_elements
+            or (self.use_ring4_icn and nbytes > self.small_ar_max_bytes)
+        ):
             red = scratch_red[: input_.shape[0]]
             self.all_reduce_bf16(input_, output=red)
             self._ext.launch_mhc_post_bf16(
@@ -473,11 +598,18 @@ class PpuIcnCollectives:
         if numel == 0:
             return out
         nbytes = numel * 4
+        cur_stream = torch.cuda.current_stream(self.device)
         capturing = torch.cuda.is_current_stream_capturing()
+        on_default_stream = (
+            cur_stream.cuda_stream == torch.cuda.default_stream(self.device).cuda_stream
+        )
+        # Hardware PCCL FP32 AllReduce beats custom ICNLink by 4.3x-5.8x at >= 2 MiB
+        f32_pccl_min = min(self.pccl_min_bytes, 2097152)
         if (
             not capturing
+            and on_default_stream
             and self.pccl_group is not None
-            and (nbytes >= self.pccl_min_bytes or numel > self.max_f32_ar_elements)
+            and (nbytes >= f32_pccl_min or numel > self.max_f32_ar_elements)
         ):
             if out.data_ptr() != input_.data_ptr():
                 out.copy_(input_)
@@ -497,7 +629,58 @@ class PpuIcnCollectives:
                 f"FP32 AllReduce numel={numel} exceeds ICNLink IPC capacity "
                 f"{self.max_f32_ar_elements} without PCCL fallback"
             )
-        stream_handle = torch.cuda.current_stream(self.device).cuda_stream
+        stream_handle = cur_stream.cuda_stream
+        if self.use_ring4_icn:
+            if nbytes <= self.f32_small_ar_max_bytes:
+                self._ext.launch_icn_allreduce_f32(
+                    input_,
+                    out,
+                    self.f32_small_ar_control,
+                    self.f32_small_ar_peer_ptrs,
+                    self._abort_dev_ptr,
+                    self.f32_small_ar_slot_stride,
+                    self.oneshot_max_bytes,
+                    self.rank,
+                    self.world_size,
+                    self.blocks,
+                    self.threads,
+                    stream_handle,
+                )
+            elif (numel & 3) == 0 and (numel >> 2) >= 192:
+                self._ext.launch_ring4_icn_allreduce_f32(
+                    input_,
+                    out,
+                    self.f32_ar_control,
+                    self.f32_ar_peer_ptrs,
+                    self._abort_dev_ptr,
+                    self.f32_ar_slot_stride,
+                    self.rank,
+                    self.ring4_blocks,
+                    self.ring4_threads,
+                    stream_handle,
+                )
+            else:
+                flat_in = input_.reshape(-1)
+                flat_out = out.reshape(-1)
+                step_el = self.f32_small_ar_max_bytes // 4
+                for lo in range(0, numel, step_el):
+                    hi = min(numel, lo + step_el)
+                    self._ext.launch_icn_allreduce_f32(
+                        flat_in[lo:hi],
+                        flat_out[lo:hi],
+                        self.f32_small_ar_control,
+                        self.f32_small_ar_peer_ptrs,
+                        self._abort_dev_ptr,
+                        self.f32_small_ar_slot_stride,
+                        self.oneshot_max_bytes,
+                        self.rank,
+                        self.world_size,
+                        self.blocks,
+                        self.threads,
+                        stream_handle,
+                    )
+            self.icn_f32_ar_calls += 1
+            return out
         self._ext.launch_icn_allreduce_f32(
             input_,
             out,

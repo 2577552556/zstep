@@ -829,6 +829,664 @@ __global__ void decode_commit_tokens_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// 2b. Topology-Aware Pure-ICN 2x4 Hierarchical + 4-Ring Full-Duplex AllReduce
+//     (Zero SYS/PCIe/UPI traffic, Zero PCCL/NCCL, Exact FP32, CUDA-Graph-Safe)
+// ---------------------------------------------------------------------------
+// PPU-ZW810E 8-PPU Rear-Group physical ICN links (`ppu-smi topo -m`):
+//   Quad 0 = {0,1,2,3}, Quad 1 = {4,5,6,7} (fully connected intra-quad ICN1/ICN2)
+//   Inter-quad bridges: 0<->4 (ICN1), 1<->5 (ICN1), 2<->6 (ICN2), 3<->7 (ICN2)
+//   Disjoint Hamiltonian Rings (100% of all 6 physical ICN ports per PPU):
+//     Ring 0 (ICN2 CW):  0 -> 1 -> 2 -> 6 -> 5 -> 4 -> 7 -> 3 -> 0
+//     Ring 1 (ICN2 CCW): 0 -> 3 -> 7 -> 4 -> 5 -> 6 -> 2 -> 1 -> 0
+//     Ring 2 (ICN1 CW):  0 -> 2 -> 3 -> 1 -> 5 -> 7 -> 6 -> 4 -> 0
+//     Ring 3 (ICN1 CCW): 0 -> 4 -> 6 -> 7 -> 5 -> 1 -> 3 -> 2 -> 0
+
+__device__ __constant__ int kIcnRingPos[4][8] = {
+    {0, 1, 2, 7, 5, 4, 3, 6},
+    {0, 7, 6, 1, 3, 4, 5, 2},
+    {0, 3, 1, 2, 7, 4, 6, 5},
+    {0, 5, 7, 6, 1, 4, 2, 3},
+};
+__device__ __constant__ int kIcnRingNext[4][8] = {
+    {1, 2, 6, 0, 7, 4, 5, 3},
+    {3, 0, 1, 7, 5, 6, 2, 4},
+    {2, 5, 3, 1, 0, 7, 4, 6},
+    {4, 3, 0, 2, 6, 1, 7, 5},
+};
+__device__ __constant__ int kIcnRingPrev[4][8] = {
+    {3, 0, 1, 7, 5, 6, 2, 4},
+    {1, 2, 6, 0, 7, 4, 5, 3},
+    {4, 3, 0, 2, 6, 1, 7, 5},
+    {2, 5, 3, 1, 0, 7, 4, 6},
+};
+
+__device__ __forceinline__ void icn_hier_slice_w1122(
+    int64_t num_vecs, int k, int64_t& beg, int64_t& end) {
+    const int w0 = (k == 0) ? 0 : ((k == 1) ? 1 : ((k == 2) ? 2 : 4));
+    const int w1 = (k == 0) ? 1 : ((k == 1) ? 2 : ((k == 2) ? 4 : 6));
+    beg = (w0 * num_vecs) / 6;
+    end = (w1 * num_vecs) / 6;
+}
+
+__device__ __forceinline__ void icn_map_block_to_ring4(
+    int bid,
+    int gdim,
+    int64_t num_vecs,
+    int& ring_id,
+    int& local_bid,
+    int& ring_blks,
+    int64_t& ring_beg,
+    int64_t& ring_end) {
+    const int b0 = (gdim * 2) / 6;
+    const int b1 = (gdim * 4) / 6;
+    const int b2 = (gdim * 5) / 6;
+    const int64_t v0 = (num_vecs * 2) / 6;
+    const int64_t v1 = (num_vecs * 4) / 6;
+    const int64_t v2 = (num_vecs * 5) / 6;
+    if (bid < b0) {
+        ring_id = 0;
+        local_bid = bid;
+        ring_blks = b0;
+        ring_beg = 0;
+        ring_end = v0;
+    } else if (bid < b1) {
+        ring_id = 1;
+        local_bid = bid - b0;
+        ring_blks = b1 - b0;
+        ring_beg = v0;
+        ring_end = v1;
+    } else if (bid < b2) {
+        ring_id = 2;
+        local_bid = bid - b1;
+        ring_blks = b2 - b1;
+        ring_beg = v1;
+        ring_end = v2;
+    } else {
+        ring_id = 3;
+        local_bid = bid - b2;
+        ring_blks = gdim - b2;
+        ring_beg = v2;
+        ring_end = num_vecs;
+    }
+}
+
+// Medium-payload (64 KiB < nbytes <= 512 KiB) 2x4 Quad + Bridge Pure-ICN BF16 AllReduce (exact FP32).
+__global__ void hier_icn_allreduce_bf16_kernel(
+    const uint4* __restrict__ input,
+    uint4* __restrict__ output,
+    uint64_t* __restrict__ control,
+    const std::uintptr_t* __restrict__ peer_ptrs,
+    const volatile uint64_t* __restrict__ abort_ptr,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank) {
+    __shared__ unsigned long long s_step;
+    __shared__ int s_abort;
+    __shared__ char* s_peers[8];
+
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int gdim = gridDim.x;
+    const int quad = rank >> 2;
+    const int lr = rank & 3;
+    const int qbase = quad << 2;
+    const int partner = rank ^ 4;
+
+    if (tid < 8) {
+        s_peers[tid] = reinterpret_cast<char*>(peer_ptrs[tid]);
+    }
+    if (tid == 0) {
+        const unsigned long long next = static_cast<unsigned long long>(control[bid] + 1ULL);
+        control[bid] = next;
+        s_step = next;
+        s_abort = 0;
+    }
+    __syncthreads();
+
+    const unsigned long long step = s_step;
+    const int slot = static_cast<int>((step - 1ULL) & (kRingSlots - 1));
+    char* my_base = s_peers[rank];
+
+    if (step > kRingSlots) {
+        const unsigned long long min_done = step - kRingSlots;
+        if (tid < 4 && tid != lr) {
+            if (!spin_wait_flag(
+                    flag_slot_ptr(my_base, kDoneFlagsBase, slot, bid, 0, tid),
+                    min_done,
+                    abort_ptr)) {
+                s_abort = 1;
+            }
+        } else if (tid == 4) {
+            if (!spin_wait_flag(
+                    flag_slot_ptr(my_base, kDoneFlagsBase, slot, bid, 0, 4),
+                    min_done,
+                    abort_ptr)) {
+                s_abort = 1;
+            }
+        }
+        __syncthreads();
+        if (s_abort) return;
+    }
+
+    const int64_t slot_off = kDataBaseOffset + static_cast<int64_t>(slot) * slot_stride_bytes;
+    const int64_t inbox_stride = slot_stride_bytes / (2 * kMaxRanks);
+    const int64_t ag_base_off = slot_off + slot_stride_bytes / 2;
+
+    // Phase 1: Intra-Quad Reduce-Scatter (block-striped across 3 direct intra-quad ICN peers)
+    const int perm = bid % 3;
+    for (int s = 0; s < 3; ++s) {
+        const int k = (lr + 1 + ((perm + s) % 3)) & 3;
+        int64_t k_beg, k_end;
+        icn_hier_slice_w1122(num_vecs, k, k_beg, k_end);
+        const int64_t k_len = k_end - k_beg;
+        uint4* __restrict__ dst = reinterpret_cast<uint4*>(
+            s_peers[qbase + k] + slot_off + static_cast<int64_t>(lr) * inbox_stride);
+        for (int64_t i = static_cast<int64_t>(bid) * blockDim.x + tid;
+             i < k_len;
+             i += static_cast<int64_t>(gdim) * blockDim.x) {
+            dst[i] = input[k_beg + i];
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (tid < 4 && tid != lr) {
+        atomicExch(flag_slot_ptr(s_peers[qbase + tid], kReadyFlagsBase, slot, bid, 0, lr), step);
+        if (!spin_wait_flag(
+                flag_slot_ptr(my_base, kReadyFlagsBase, slot, bid, 0, tid),
+                step,
+                abort_ptr)) {
+            s_abort = 1;
+        }
+    }
+    __syncthreads();
+    if (s_abort) return;
+    __threadfence_system();
+
+    // Phase 2: Intra-quad FP32 reduce + fused exact-FP32 push to direct inter-quad ICN partner
+    int64_t my_beg, my_end;
+    icn_hier_slice_w1122(num_vecs, lr, my_beg, my_end);
+    const int64_t my_len = my_end - my_beg;
+    const uint4* src0 = reinterpret_cast<const uint4*>(
+        my_base + slot_off + static_cast<int64_t>((lr + 1) & 3) * inbox_stride);
+    const uint4* src1 = reinterpret_cast<const uint4*>(
+        my_base + slot_off + static_cast<int64_t>((lr + 2) & 3) * inbox_stride);
+    const uint4* src2 = reinterpret_cast<const uint4*>(
+        my_base + slot_off + static_cast<int64_t>((lr + 3) & 3) * inbox_stride);
+    uint4* __restrict__ p_dst = reinterpret_cast<uint4*>(
+        s_peers[partner] + slot_off + 4 * inbox_stride);
+    uint4* __restrict__ self_save = reinterpret_cast<uint4*>(
+        my_base + slot_off + 5 * inbox_stride);
+    for (int64_t i = static_cast<int64_t>(bid) * blockDim.x + tid;
+         i < my_len;
+         i += static_cast<int64_t>(gdim) * blockDim.x) {
+        float acc[8], v0[8], v1[8], v2[8];
+        unpack_bf16x8(input[my_beg + i], acc);
+        unpack_bf16x8(__ldcv(src0 + i), v0);
+        unpack_bf16x8(__ldcv(src1 + i), v1);
+        unpack_bf16x8(__ldcv(src2 + i), v2);
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) acc[c] += v0[c] + v1[c] + v2[c];
+        uint4 u0, u1;
+        std::memcpy(&u0, acc, 16);
+        std::memcpy(&u1, acc + 4, 16);
+        self_save[2 * i + 0] = u0;
+        self_save[2 * i + 1] = u1;
+        p_dst[2 * i + 0] = u0;
+        p_dst[2 * i + 1] = u1;
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0) {
+        atomicExch(flag_slot_ptr(s_peers[partner], kReadyFlagsBase, slot, bid, 0, 4), step);
+        if (!spin_wait_flag(
+                flag_slot_ptr(my_base, kReadyFlagsBase, slot, bid, 0, 4),
+                step,
+                abort_ptr)) {
+            s_abort = 1;
+        }
+    }
+    __syncthreads();
+    if (s_abort) return;
+    __threadfence_system();
+
+    // Phase 3: Inter-quad exact FP32 sum + fused intra-quad AllGather push
+    const int k0 = (lr + 1 + perm) & 3;
+    const int k1 = (lr + 1 + ((perm + 1) % 3)) & 3;
+    const int k2 = (lr + 1 + ((perm + 2) % 3)) & 3;
+    uint4* __restrict__ ag0 = reinterpret_cast<uint4*>(
+        s_peers[qbase + k0] + ag_base_off + static_cast<int64_t>(lr) * inbox_stride);
+    uint4* __restrict__ ag1 = reinterpret_cast<uint4*>(
+        s_peers[qbase + k1] + ag_base_off + static_cast<int64_t>(lr) * inbox_stride);
+    uint4* __restrict__ ag2 = reinterpret_cast<uint4*>(
+        s_peers[qbase + k2] + ag_base_off + static_cast<int64_t>(lr) * inbox_stride);
+    const uint4* partner_in = reinterpret_cast<const uint4*>(
+        my_base + slot_off + 4 * inbox_stride);
+    const uint4* self_in = reinterpret_cast<const uint4*>(
+        my_base + slot_off + 5 * inbox_stride);
+    for (int64_t i = static_cast<int64_t>(bid) * blockDim.x + tid;
+         i < my_len;
+         i += static_cast<int64_t>(gdim) * blockDim.x) {
+        uint4 a0u = self_in[2 * i + 0];
+        uint4 a1u = self_in[2 * i + 1];
+        uint4 b0u = __ldcv(partner_in + 2 * i + 0);
+        uint4 b1u = __ldcv(partner_in + 2 * i + 1);
+        float a[8], b[8], acc[8];
+        std::memcpy(a, &a0u, 16);
+        std::memcpy(a + 4, &a1u, 16);
+        std::memcpy(b, &b0u, 16);
+        std::memcpy(b + 4, &b1u, 16);
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) acc[c] = a[c] + b[c];
+        const uint4 out_v = pack_bf16x8(acc);
+        output[my_beg + i] = out_v;
+        ag0[i] = out_v;
+        ag1[i] = out_v;
+        ag2[i] = out_v;
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (tid < 4 && tid != lr) {
+        atomicExch(flag_slot_ptr(s_peers[qbase + tid], kReadyFlagsBase, slot, bid, 1, lr), step);
+        if (!spin_wait_flag(
+                flag_slot_ptr(my_base, kReadyFlagsBase, slot, bid, 1, tid),
+                step,
+                abort_ptr)) {
+            s_abort = 1;
+        }
+    }
+    __syncthreads();
+    if (s_abort) return;
+    __threadfence_system();
+
+    for (int s = 0; s < 3; ++s) {
+        const int k = (lr + 1 + s) & 3;
+        int64_t k_beg, k_end;
+        icn_hier_slice_w1122(num_vecs, k, k_beg, k_end);
+        const int64_t k_len = k_end - k_beg;
+        const uint4* ag_src = reinterpret_cast<const uint4*>(
+            my_base + ag_base_off + static_cast<int64_t>(k) * inbox_stride);
+        for (int64_t i = static_cast<int64_t>(bid) * blockDim.x + tid;
+             i < k_len;
+             i += static_cast<int64_t>(gdim) * blockDim.x) {
+            output[k_beg + i] = __ldcv(ag_src + i);
+        }
+    }
+
+    __syncthreads();
+    __threadfence_system();
+    if (tid < 4 && tid != lr) {
+        atomicExch(flag_slot_ptr(s_peers[qbase + tid], kDoneFlagsBase, slot, bid, 0, lr), step);
+    } else if (tid == 4) {
+        atomicExch(flag_slot_ptr(s_peers[partner], kDoneFlagsBase, slot, bid, 0, 4), step);
+    }
+}
+
+// Large-payload (> 512 KiB) 4-Ring Full-Duplex ICN2+ICN1 BF16 AllReduce (exact FP32 RS accumulation).
+__global__ void ring4_icn_allreduce_bf16_kernel(
+    const uint4* __restrict__ input,
+    uint4* __restrict__ output,
+    uint64_t* __restrict__ control,
+    const std::uintptr_t* __restrict__ peer_ptrs,
+    const volatile uint64_t* __restrict__ abort_ptr,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank) {
+    __shared__ unsigned long long s_step;
+    __shared__ int s_abort;
+    __shared__ char* s_my_base;
+    __shared__ char* s_next_base;
+    __shared__ char* s_prev_base;
+
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int gdim = gridDim.x;
+
+    int ring_id, local_bid, ring_blks;
+    int64_t ring_beg, ring_end;
+    icn_map_block_to_ring4(
+        bid, gdim, num_vecs, ring_id, local_bid, ring_blks, ring_beg, ring_end);
+    const int rpos = kIcnRingPos[ring_id][rank];
+    const int next_p = kIcnRingNext[ring_id][rank];
+    const int prev_p = kIcnRingPrev[ring_id][rank];
+
+    if (tid == 0) {
+        const unsigned long long next = static_cast<unsigned long long>(control[bid] + 1ULL);
+        control[bid] = next;
+        s_step = next;
+        s_abort = 0;
+        s_my_base = reinterpret_cast<char*>(peer_ptrs[rank]);
+        s_next_base = reinterpret_cast<char*>(peer_ptrs[next_p]);
+        s_prev_base = reinterpret_cast<char*>(peer_ptrs[prev_p]);
+    }
+    __syncthreads();
+
+    const unsigned long long step = s_step;
+    const int slot = static_cast<int>((step - 1ULL) & (kRingSlots - 1));
+    char* my_base = s_my_base;
+    char* next_base = s_next_base;
+    char* prev_base = s_prev_base;
+
+    if (step > kRingSlots) {
+        if (tid == 0) {
+            if (!spin_wait_flag(
+                    flag_slot_ptr(my_base, kDoneFlagsBase, slot, bid, 0, 0),
+                    step - kRingSlots,
+                    abort_ptr)) {
+                s_abort = 1;
+            }
+        }
+        __syncthreads();
+        if (s_abort) return;
+    }
+
+    const int64_t ring_len = ring_end - ring_beg;
+    const int64_t blk_beg = ring_beg + (ring_len * local_bid) / ring_blks;
+    const int64_t blk_end = ring_beg + (ring_len * (local_bid + 1)) / ring_blks;
+    const int64_t blk_len = blk_end - blk_beg;
+
+    const int64_t slot_off = kDataBaseOffset + static_cast<int64_t>(slot) * slot_stride_bytes;
+    const int64_t blk_region_stride = (slot_stride_bytes / gdim) & ~63LL;
+    const int64_t sub_buf_stride = (blk_region_stride / 14) & ~63LL;
+    char* my_blk_buf = my_base + slot_off + static_cast<int64_t>(bid) * blk_region_stride;
+    char* next_blk_buf = next_base + slot_off + static_cast<int64_t>(bid) * blk_region_stride;
+
+    unsigned long long* next_ready = flag_slot_ptr(next_base, kReadyFlagsBase, slot, bid, 0, 0);
+    unsigned long long* my_ready = flag_slot_ptr(my_base, kReadyFlagsBase, slot, bid, 0, 0);
+    const unsigned long long base_sig = (step - 1ULL) * 14ULL;
+
+    // 7 Reduce-Scatter steps in exact FP32
+    for (int s = 0; s < 7; ++s) {
+        const int seg = (rpos - s + 8) & 7;
+        const int64_t seg_beg = blk_beg + (blk_len * seg) / 8;
+        const int64_t seg_end = blk_beg + (blk_len * (seg + 1)) / 8;
+        const int64_t seg_len = seg_end - seg_beg;
+        uint4* __restrict__ dst = reinterpret_cast<uint4*>(
+            next_blk_buf + static_cast<int64_t>(s) * sub_buf_stride);
+        if (s == 0) {
+            for (int64_t i = tid; i < seg_len; i += blockDim.x) {
+                float v[8];
+                unpack_bf16x8(input[seg_beg + i], v);
+                uint4 u0, u1;
+                std::memcpy(&u0, v, 16);
+                std::memcpy(&u1, v + 4, 16);
+                dst[2 * i + 0] = u0;
+                dst[2 * i + 1] = u1;
+            }
+        } else {
+            const uint4* src = reinterpret_cast<const uint4*>(
+                my_blk_buf + static_cast<int64_t>(s - 1) * sub_buf_stride);
+            for (int64_t i = tid; i < seg_len; i += blockDim.x) {
+                uint4 r0 = __ldcv(src + 2 * i + 0);
+                uint4 r1 = __ldcv(src + 2 * i + 1);
+                float a[8], b[8];
+                std::memcpy(a, &r0, 16);
+                std::memcpy(a + 4, &r1, 16);
+                unpack_bf16x8(input[seg_beg + i], b);
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) a[c] += b[c];
+                uint4 u0, u1;
+                std::memcpy(&u0, a, 16);
+                std::memcpy(&u1, a + 4, 16);
+                dst[2 * i + 0] = u0;
+                dst[2 * i + 1] = u1;
+            }
+        }
+        __syncthreads();
+        __threadfence_system();
+        if (tid == 0) {
+            const unsigned long long sig = base_sig + static_cast<unsigned long long>(s + 1);
+            atomicExch(next_ready, sig);
+            if (!spin_wait_flag(my_ready, sig, abort_ptr)) {
+                s_abort = 1;
+            }
+        }
+        __syncthreads();
+        if (s_abort) return;
+        __threadfence_system();
+    }
+
+    // Final reduce + 7 BF16 AllGather steps
+    for (int s = 0; s < 7; ++s) {
+        const int seg = (rpos + 1 - s + 8) & 7;
+        const int64_t seg_beg = blk_beg + (blk_len * seg) / 8;
+        const int64_t seg_end = blk_beg + (blk_len * (seg + 1)) / 8;
+        const int64_t seg_len = seg_end - seg_beg;
+        uint4* __restrict__ dst = reinterpret_cast<uint4*>(
+            next_blk_buf + static_cast<int64_t>(7 + s) * sub_buf_stride);
+        if (s == 0) {
+            const uint4* src = reinterpret_cast<const uint4*>(my_blk_buf + 6 * sub_buf_stride);
+            for (int64_t i = tid; i < seg_len; i += blockDim.x) {
+                uint4 r0 = __ldcv(src + 2 * i + 0);
+                uint4 r1 = __ldcv(src + 2 * i + 1);
+                float a[8], b[8];
+                std::memcpy(a, &r0, 16);
+                std::memcpy(a + 4, &r1, 16);
+                unpack_bf16x8(input[seg_beg + i], b);
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) a[c] += b[c];
+                const uint4 fin = pack_bf16x8(a);
+                output[seg_beg + i] = fin;
+                dst[i] = fin;
+            }
+        } else {
+            const uint4* src = reinterpret_cast<const uint4*>(
+                my_blk_buf + static_cast<int64_t>(7 + s - 1) * sub_buf_stride);
+            for (int64_t i = tid; i < seg_len; i += blockDim.x) {
+                const uint4 fin = __ldcv(src + i);
+                output[seg_beg + i] = fin;
+                dst[i] = fin;
+            }
+        }
+        __syncthreads();
+        __threadfence_system();
+        if (tid == 0) {
+            const unsigned long long sig = base_sig + static_cast<unsigned long long>(8 + s);
+            atomicExch(next_ready, sig);
+            if (!spin_wait_flag(my_ready, sig, abort_ptr)) {
+                s_abort = 1;
+            }
+        }
+        __syncthreads();
+        if (s_abort) return;
+        __threadfence_system();
+    }
+
+    {
+        const int seg = (rpos + 2) & 7;
+        const int64_t seg_beg = blk_beg + (blk_len * seg) / 8;
+        const int64_t seg_end = blk_beg + (blk_len * (seg + 1)) / 8;
+        const int64_t seg_len = seg_end - seg_beg;
+        const uint4* src = reinterpret_cast<const uint4*>(my_blk_buf + 13 * sub_buf_stride);
+        for (int64_t i = tid; i < seg_len; i += blockDim.x) {
+            output[seg_beg + i] = __ldcv(src + i);
+        }
+    }
+
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0) {
+        atomicExch(flag_slot_ptr(prev_base, kDoneFlagsBase, slot, bid, 0, 0), step);
+    }
+}
+
+// Large-payload (> 256 KiB) 4-Ring Full-Duplex ICN2+ICN1 FP32 AllReduce (exact FP32, CUDA-Graph-Safe).
+__global__ void ring4_icn_allreduce_f32_kernel(
+    const uint4* __restrict__ input,
+    uint4* __restrict__ output,
+    uint64_t* __restrict__ control,
+    const std::uintptr_t* __restrict__ peer_ptrs,
+    const volatile uint64_t* __restrict__ abort_ptr,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank) {
+    __shared__ unsigned long long s_step;
+    __shared__ int s_abort;
+    __shared__ char* s_my_base;
+    __shared__ char* s_next_base;
+    __shared__ char* s_prev_base;
+
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int gdim = gridDim.x;
+
+    int ring_id, local_bid, ring_blks;
+    int64_t ring_beg, ring_end;
+    icn_map_block_to_ring4(
+        bid, gdim, num_vecs, ring_id, local_bid, ring_blks, ring_beg, ring_end);
+    const int rpos = kIcnRingPos[ring_id][rank];
+    const int next_p = kIcnRingNext[ring_id][rank];
+    const int prev_p = kIcnRingPrev[ring_id][rank];
+
+    if (tid == 0) {
+        const unsigned long long next = static_cast<unsigned long long>(control[bid] + 1ULL);
+        control[bid] = next;
+        s_step = next;
+        s_abort = 0;
+        s_my_base = reinterpret_cast<char*>(peer_ptrs[rank]);
+        s_next_base = reinterpret_cast<char*>(peer_ptrs[next_p]);
+        s_prev_base = reinterpret_cast<char*>(peer_ptrs[prev_p]);
+    }
+    __syncthreads();
+
+    const unsigned long long step = s_step;
+    const int slot = static_cast<int>((step - 1ULL) & (kRingSlots - 1));
+    char* my_base = s_my_base;
+    char* next_base = s_next_base;
+    char* prev_base = s_prev_base;
+
+    if (step > kRingSlots) {
+        if (tid == 0) {
+            if (!spin_wait_flag(
+                    flag_slot_ptr(my_base, kDoneFlagsBase, slot, bid, 0, 0),
+                    step - kRingSlots,
+                    abort_ptr)) {
+                s_abort = 1;
+            }
+        }
+        __syncthreads();
+        if (s_abort) return;
+    }
+
+    const int64_t ring_len = ring_end - ring_beg;
+    const int64_t blk_beg = ring_beg + (ring_len * local_bid) / ring_blks;
+    const int64_t blk_end = ring_beg + (ring_len * (local_bid + 1)) / ring_blks;
+    const int64_t blk_len = blk_end - blk_beg;
+
+    const int64_t slot_off = kDataBaseOffset + static_cast<int64_t>(slot) * slot_stride_bytes;
+    const int64_t blk_region_stride = (slot_stride_bytes / gdim) & ~63LL;
+    const int64_t sub_buf_stride = (blk_region_stride / 14) & ~63LL;
+    char* my_blk_buf = my_base + slot_off + static_cast<int64_t>(bid) * blk_region_stride;
+    char* next_blk_buf = next_base + slot_off + static_cast<int64_t>(bid) * blk_region_stride;
+
+    unsigned long long* next_ready = flag_slot_ptr(next_base, kReadyFlagsBase, slot, bid, 0, 0);
+    unsigned long long* my_ready = flag_slot_ptr(my_base, kReadyFlagsBase, slot, bid, 0, 0);
+    const unsigned long long base_sig = (step - 1ULL) * 14ULL;
+
+    for (int s = 0; s < 7; ++s) {
+        const int seg = (rpos - s + 8) & 7;
+        const int64_t seg_beg = blk_beg + (blk_len * seg) / 8;
+        const int64_t seg_end = blk_beg + (blk_len * (seg + 1)) / 8;
+        const int64_t seg_len = seg_end - seg_beg;
+        uint4* __restrict__ dst = reinterpret_cast<uint4*>(
+            next_blk_buf + static_cast<int64_t>(s) * sub_buf_stride);
+        if (s == 0) {
+            for (int64_t i = tid; i < seg_len; i += blockDim.x) {
+                dst[i] = input[seg_beg + i];
+            }
+        } else {
+            const uint4* src = reinterpret_cast<const uint4*>(
+                my_blk_buf + static_cast<int64_t>(s - 1) * sub_buf_stride);
+            for (int64_t i = tid; i < seg_len; i += blockDim.x) {
+                uint4 ru = __ldcv(src + i);
+                uint4 iu = input[seg_beg + i];
+                float a[4], b[4];
+                std::memcpy(a, &ru, 16);
+                std::memcpy(b, &iu, 16);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) a[c] += b[c];
+                uint4 ou;
+                std::memcpy(&ou, a, 16);
+                dst[i] = ou;
+            }
+        }
+        __syncthreads();
+        __threadfence_system();
+        if (tid == 0) {
+            const unsigned long long sig = base_sig + static_cast<unsigned long long>(s + 1);
+            atomicExch(next_ready, sig);
+            if (!spin_wait_flag(my_ready, sig, abort_ptr)) {
+                s_abort = 1;
+            }
+        }
+        __syncthreads();
+        if (s_abort) return;
+        __threadfence_system();
+    }
+
+    for (int s = 0; s < 7; ++s) {
+        const int seg = (rpos + 1 - s + 8) & 7;
+        const int64_t seg_beg = blk_beg + (blk_len * seg) / 8;
+        const int64_t seg_end = blk_beg + (blk_len * (seg + 1)) / 8;
+        const int64_t seg_len = seg_end - seg_beg;
+        uint4* __restrict__ dst = reinterpret_cast<uint4*>(
+            next_blk_buf + static_cast<int64_t>(7 + s) * sub_buf_stride);
+        if (s == 0) {
+            const uint4* src = reinterpret_cast<const uint4*>(my_blk_buf + 6 * sub_buf_stride);
+            for (int64_t i = tid; i < seg_len; i += blockDim.x) {
+                uint4 ru = __ldcv(src + i);
+                uint4 iu = input[seg_beg + i];
+                float a[4], b[4];
+                std::memcpy(a, &ru, 16);
+                std::memcpy(b, &iu, 16);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) a[c] += b[c];
+                uint4 ou;
+                std::memcpy(&ou, a, 16);
+                output[seg_beg + i] = ou;
+                dst[i] = ou;
+            }
+        } else {
+            const uint4* src = reinterpret_cast<const uint4*>(
+                my_blk_buf + static_cast<int64_t>(7 + s - 1) * sub_buf_stride);
+            for (int64_t i = tid; i < seg_len; i += blockDim.x) {
+                const uint4 fin = __ldcv(src + i);
+                output[seg_beg + i] = fin;
+                dst[i] = fin;
+            }
+        }
+        __syncthreads();
+        __threadfence_system();
+        if (tid == 0) {
+            const unsigned long long sig = base_sig + static_cast<unsigned long long>(8 + s);
+            atomicExch(next_ready, sig);
+            if (!spin_wait_flag(my_ready, sig, abort_ptr)) {
+                s_abort = 1;
+            }
+        }
+        __syncthreads();
+        if (s_abort) return;
+        __threadfence_system();
+    }
+
+    {
+        const int seg = (rpos + 2) & 7;
+        const int64_t seg_beg = blk_beg + (blk_len * seg) / 8;
+        const int64_t seg_end = blk_beg + (blk_len * (seg + 1)) / 8;
+        const int64_t seg_len = seg_end - seg_beg;
+        const uint4* src = reinterpret_cast<const uint4*>(my_blk_buf + 13 * sub_buf_stride);
+        for (int64_t i = tid; i < seg_len; i += blockDim.x) {
+            output[seg_beg + i] = __ldcv(src + i);
+        }
+    }
+
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0) {
+        atomicExch(flag_slot_ptr(prev_base, kDoneFlagsBase, slot, bid, 0, 0), step);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 3. RMSNorm + Hyper-Connections (mHC) + RoPE + Inplace Quant Kernels
 // ---------------------------------------------------------------------------
 

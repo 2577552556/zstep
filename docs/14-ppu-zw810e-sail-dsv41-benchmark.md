@@ -2,30 +2,73 @@
 
 ## Overview
 
-`DeepSeekV41SailStepRunner` (`worker/zstep_worker/models/deepseek_v41_sail.py`) and `kernels_sail` (`worker/zstep_worker/kernels_sail/`) provide native `TP=8` inference and zero-host-stall `DSpark (K=5)` speculative decoding for **DeepSeek-V4.1-Flash (`476 GiB`)** on **8 × T-Head PPU-ZW810E (`96 GiB` HBM2e, `SAIL 1.7` / `HGGC 12.3` / `triton-for-sail 3.4`)**.
+`DeepSeekV41SailStepRunner` (`worker/zstep_worker/models/deepseek_v41_sail.py`) and `kernels_sail` (`worker/zstep_worker/kernels_sail/`) provide native `TP=8` inference and zero-host-stall `DSpark (K=5)` speculative decoding for **DeepSeek-V4.1-Flash (`476 GiB`)** on **8 × T-Head PPU-ZW810E (`96 GiB` HBM2e, `SAIL 1.7` / `HGGC 12.3` / `triton-for-sail 3.4`)**, evolved across **five formal `evolith` generations (`Gen-1 → Gen-2b → Gen-3 → Gen-4 → Gen-5 Long-Context`)**.
 
-Key Generation-4 architectural components:
-- **Warp `__shfl_sync` Register FP4 LUT + 2-Col Reuse + Flattened `(k, kg)` MXFP4 MoE GEMV (`ozaki_fast_fp4`)**: Eliminates shared-memory LUT bank conflicts, halves `s_x` reads in `gate_up`, lifts `down_combine` SIMD lane utilization from `28.1%` to `96.4%`, and pairs with chunked 128-bit MXFP4 dequant + mixed-precision `acBLAS` (`CUDA_R_16BF -> CUDA_R_32F`) for prefill (`moe_gemv_max_rows=256`).
-- **Ozaki `2×BF16 -> FP32` Tensor-Core Projections (`make_ozaki2_bf16` + `launch_gemm_bf16_f32_nt`)**: Lossless 2-term BF16 decomposition on AIU Tensor Cores for MoE Router, `cr=2` Compressor (`compressor_cr2_fused`), and large-batch `mHC`, preserving exact greedy token parity at Tensor-Core throughput.
-- **128-bit Vectorized Single-Pass Split-K `mHC` + 16-Lane Warp Sinkhorn (`vec_1pass_ozaki`)**: Self-resetting arrival counter + half-warp `__shfl_xor_sync` 20-iter Sinkhorn (`zero` shared-memory barriers inside Sinkhorn).
-- **Pipelined Flash-Decoding Split-K Sparse MQA (`triton_splitk`) & 128-bit Staggered-Burst `ICNLink` P2P Collectives (`PpuIcnCollectives`)**: Branch-free software-pipelined Triton Stage-1 + exact `attn_sink` HGGC reduction, plus CUDA-Graph-safe BF16/FP32 AllReduce and Top-2 Argmax over ICNLink.
-- **Zero-Host-Stall Fused `DSpark (K=5)` Post-Verify + Draft `CUDAGraph` (`post_verify_draft_graphs`)**: Device-resident `dspark_sail_verify_prep_kernel` + `fused_mtp_ctx_kv_epilogue_bf16_kernel` + 3-layer MTP + 5-step BF16 Markov chain in a single CUDA Graph (`TRITON_RECOMPILATIONS=0`, `WATCHED_KERNELS=5`, `128 / 128` exact match on `prime_squares_table`).
+### Generation-5 (Long-Context) Architectural Breakthroughs (`SailPolicy v5`)
 
-## End-to-End Measured Results (`8 × PPU-ZW810E`, `in=512, out=128`)
+- **Topology-Aware Pure-ICN `2×4` Hierarchical + 4-Ring Full-Duplex `ICN2+ICN1` Collectives (`ar_algo="ring4_icn"`)**:
+  - Physical interconnect discovery (`ppu-smi topo -m`, PPU `0..7`) reveals two fully-connected 4-PPU quads (`{0,1,2,3}` and `{4,5,6,7}`) joined by 4 direct inter-quad bridges (`0↔4 ICN1`, `1↔5 ICN1`, `2↔6 ICN2`, `3↔7 ICN2`), while the remaining 12 cross-quad pairs traverse slow `SYS` (PCIe + CPU UPI).
+  - **Explicit Hardware Capability Boundary**: Mixing PyTorch `ProcessGroupNCCL` (PCCL) with custom `cudaIpcOpenMemHandle` P2P kernels in the same process on `alixpu 1.6.1 / SAIL 1.7.0` causes non-deterministic `Xid 896 (Shader exception)` / `Xid 1156 (L1 Tlb xnack)` faults (`~10%` failure rate). Keeping `ar_pccl_min_bytes = 67108864` eliminates PCCL mixing completely (`0` `Xid` faults across 37 consecutive micro + full-model launches).
+  - `10_icn_collectives.cu` replaces flat 8-way all-to-all IPC reads with:
+    1. `hier_icn_allreduce_bf16_kernel` (`64 KiB < nbytes <= 512 KiB`): `2×4` intra-quad + `1:1:2:2` bridge-weighted exact FP32 AllReduce (`2.91×` at `M=16`).
+    2. `ring4_icn_allreduce_bf16_kernel` (`> 512 KiB`) & `ring4_icn_allreduce_f32_kernel` (`> 256 KiB`): 24 CTAs distributed across **two edge-disjoint 8-PPU Hamiltonian rings** (`ICN2`: `0↔1↔2↔6↔5↔4↔7↔3↔0`; `ICN1`: `0↔2↔3↔1↔5↔7↔6↔4↔0`, weighted `2:2:1:1` across 4 full-duplex rings) saturating 100% of all 6 physical ICN ports per PPU with **zero `SYS` traffic** (`2.00×` double-seed micro speedup, `2.38×` at `16 MiB` FP32).
+  - Also cuts IPC ring stride (`5×` BF16 / `3×` FP32 vs `9×`), reclaiming **`+1.90 GiB/PPU` free HBM** even with 4 long-context CUDA Graph tiers captured.
+- **Row-Tiled AIU Tensor-Core Paged Indexer + $O(N)$ Radix Top-512 + 4-Tier Long-Context `CUDAGraph`s (`engram_indexer_backend="fused_hggc_ozaki_tc"`, `longctx_graphs=1`)**:
+  - `_triton_indexer_paged_score_kernel` (`do_not_specialize` -> single compiled binary, 6th watched kernel `sail_indexer_paged_tc`), `indexer_candidate_blocks_kernel` + `indexer_longctx_topk512_slots_kernel` (`40_gen4_ozaki_dspark.cu`), and 4-tier long-context decode/verify graphs (`lc_tiers = [2048, 10240, 18432, max_model_len]`).
+  - Double-seed micro speedup **`1.71× / 1.76×`**, and cuts `8K–32K` decode TPOT by **`3.4×–3.8×`** (`55–59 ms → 15–16 ms`).
+- **Exact Valid-Tile `acBLAS` MXFP4 MoE Prefill (`moe_prefill_backend="dequant_acblas_exact"`)**:
+  - Uses `eff_bm=128` for `rows >= 4096` and exact `num_valid_tiles_buf[0].item()` outside graph capture (`rows >= 512`), pruning ~45% empty expert tiles with **`0.00000` bit-exact parity** vs Gen-4 `dequant_acblas` (`1.14×–1.15×` double-seed micro win).
+- **Inherited Generation-4 Components**:
+  - Warp `__shfl_sync` register FP4 LUT + 2-col reuse + flattened `(k, kg)` MXFP4 MoE GEMV (`ozaki_fast_fp4`), Ozaki `2×BF16 -> FP32` Tensor-Core projections, 128-bit single-pass Split-K `mHC` + 16-lane warp Sinkhorn (`vec_1pass_ozaki`), pipelined Split-K sparse MQA (`triton_splitk`), and zero-host-stall fused `DSpark (K=5)` `post_verify_draft_graphs`.
 
-### Continuous Batching 5-Tier (`Gen-0` vs `Gen-3` vs `Gen-4`)
+## Formal `evolith` Generation-5 Approval
 
-| Tier (`in=512, out=128`) | Gen-0 Out (`tok/s`) | Gen-3 Out (`tok/s`) | **Gen-4 Out (`tok/s`)** | **Gen-4 Total (`tok/s`)** | Speedup vs Gen-3 / Gen-0 | Gen-3 Mean TPOT (`ms`) | **Gen-4 Mean TPOT (`ms`)** | **Gen-4 Median TTFT (`ms`)** |
+- **Lineage**: `20261128T091030Z-18aa70041ac5` (Gen-4 incumbent) $\rightarrow$ **`20261129T091012Z-315cd62751f9`** (Gen-5 approved).
+- **Admission Gate (`evolve_lc:2:4:8192:64`, 5 alternating AB/BA full-model pairs, `476 GiB` `TP=8`)**:
+  - **`deployment_approved = True`**, **`tokens_match = True`** on all `5 / 5` pairs (proposals including `qkv_fusion_mode="fused_qkv_epilogue"` were automatically fail-stopped on pair 1 by the greedy parity gate).
+  - Wall time: `15.534 s` (`16.48 out tok/s`) $\rightarrow$ **`8.713 s` (`29.38 out tok/s`)** — **`1.7830×` speedup** (`99%` bootstrap lower bound **`1.7800× > 1.03`**, `baseline_cv = 0.0014`, `candidate_cv = 0.0006`).
+- **Approved Policy**: `docs/benchmarks/sail_zw810e_dsv41_approved_policy.json` (`ar_algo="ring4_icn"`, `engram_indexer_backend="fused_hggc_ozaki_tc"`, `moe_prefill_backend="dequant_acblas_exact"`, `longctx_graphs=1`).
+
+## End-to-End Measured Results (`8 × PPU-ZW810E`)
+
+### 1. Long-Context Standard Inference (`8K / 16K / 32K`, `Gen-4` vs `Gen-5`, `zstep 8e6832e`)
+
+| Tier | Gen-4 Out (`tok/s`) | **Gen-5 Out (`tok/s`)** | Speedup | Gen-4 Total (`tok/s`) | **Gen-5 Total (`tok/s`)** | Gen-4 → **Gen-5 Med TTFT (`ms`)** | Gen-4 → **Gen-5 Mean TPOT (`ms`)** | Gen-4 → **Gen-5 P99 ITL (`ms`)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `c = 1` | `32.46` | `49.61` | **`64.95`** | **`324.74`** | **`1.31×` / `2.00×`** | `17.96` | **`13.34`** | **`276.44`** |
-| `c = 8` | `112.13` | `205.94` | **`299.94`** | **`1,499.70`** | **`1.46×` / `2.67×`** | `30.50` | **`19.43`** | **`945.90`** |
-| `c = 16` | `140.01` | `279.02` | **`396.04`** | **`1,980.20`** | **`1.42×` / `2.83×`** | `47.09` | **`31.57`** | **`947.61`** |
-| `c = 32` | `93.07` | `347.16` | **`501.02`** | **`2,505.10`** | **`1.44×` / `5.38×`** | `76.36` | **`50.43`** | **`1,586.33`** |
-| `c = 64` | `113.57` | `395.91` | **`566.41`** | **`2,832.06`** | **`1.43×` / `4.99×`** | `134.21` | **`90.13`** | **`1,685.72`** |
+| `pf8k_c1` (`8K→32, c=1`) | `8.47` | **`15.12`** | **`1.79×`** | `2,176.12` | **`3,885.17`** | `2,068.36` → **`1,650.57`** (`1.25×`) | `55.18` → **`15.03`** (**`3.67×`**) | `111.10` → **`16.03`** (**`6.93×`**) |
+| `pf16k_c1` (`16K→32, c=1`) | `5.11` | **`8.21`** | **`1.61×`** | `2,621.29` | **`4,210.24`** | `4,430.96` → **`3,412.83`** (`1.30×`) | `59.04` → **`15.63`** (**`3.78×`**) | `111.78` → **`16.52`** (**`6.77×`**) |
+| `pf32k_c1` (`32K→32, c=1`) | `2.71` | **`4.06`** | **`1.50×`** | `2,776.95` | **`4,159.85`** | `10,087.33` → **`7,378.88`** (`1.37×`) | `55.56` → **`16.15`** (**`3.44×`**) | `112.26` → **`17.16`** (**`6.54×`**) |
+| `ctx8k_c2` (`8K→128, c=2`) | `22.30` | **`47.02`** | **`2.11×`** | `1,449.58` | **`3,056.25`** | `4,091.82` → **`3,277.93`** (`1.25×`) | `58.16` → **`17.05`** (**`3.41×`**) | `77.25` → **`17.22`** (**`4.49×`**) |
+| `ctx16k_c8` (`16K→128, c=8`) | `22.81` | **`29.92`** | **`1.31×`** | `2,942.47` | **`3,859.52`** | `19,268.60` → **`15,965.82`** (`1.21×`) | `165.83` → **`116.09`** (`1.43×`) | `1,206.37` → **`1,068.75`** |
 
-### Native `DSpark (K=5)` Speculative Decoding (`Gen-0` vs `Gen-3` vs `Gen-4`)
+### 2. Long-Context Native `DSpark (K=5)` Speculative Decoding (`Gen-4` vs `Gen-5`, `zstep 8e6832e`)
 
-| Tier (`in=512, out=128`) | Gen-0 Out (`tok/s`) | Gen-3 Out (`tok/s`) | **Gen-4 Out (`tok/s`)** | **Gen-4 Total (`tok/s`)** | Speedup vs Gen-3 / Gen-0 | **Gen-4 Mean TPOT (`ms`)** | **Gen-4 Median TPOT (`ms`)** | **Gen-4 P99 TPOT (`ms`)** | **Gen-4 Median TTFT (`ms`)** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `dspark_c1` (`c = 1`) | `47.86` | `75.93` | **`130.46`** | **`652.28`** | **`1.72×` / `2.73×`** (`4.02×` vs Gen-0 non-spec) | **`5.52`** (`181.2 tok/s`) | **`4.12`** (`242.7 tok/s`) | **`4.28`** | **`280.37`** |
-| `dspark_c8` (`c = 8`) | `57.94` | `165.84` | **`296.93`** | **`1,484.64`** | **`1.79×` / `5.12×`** | **`19.32`** | **`17.25`** | **`25.97`** | **`433.16`** |
+| Tier | Gen-4 Out (`tok/s`) | **Gen-5 Out (`tok/s`)** | Speedup | Gen-4 Total (`tok/s`) | **Gen-5 Total (`tok/s`)** | Gen-4 → **Gen-5 Med TTFT (`ms`)** | Gen-4 → **Gen-5 Mean TPOT (`ms`)** | Gen-4 → **Gen-5 P99 ITL (`ms`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `dspark_8k_c1` (`8K→128, c=1`) | `32.20` | **`42.24`** | **`1.31×`** | `2,093.26` | **`2,745.59`** | `2,087.31` → **`1,670.33`** (`1.25×`) | `14.86` → **`10.70`** (`1.39×`) | `61.42` → **`23.89`** (`2.57×`) |
+| `dspark_16k_c1` (`16K→128, c=1`) | `17.77` | **`30.50`** | **`1.72×`** | `2,291.73` | **`3,934.70`** | `4,471.63` → **`3,449.86`** (`1.30×`) | `21.50` → **`5.85`** (**`3.68×`**, `170.9 tok/s`) | `63.56` → **`24.61`** (`2.58×`) |
+
+### 3. Short-Context Continuous Batching 5-Tier (`in=512, out=128`, `Gen-0` vs `Gen-3` vs `Gen-4` vs `Gen-5`)
+
+| Tier (`in=512, out=128`) | Gen-0 Out (`tok/s`) | Gen-3 Out (`tok/s`) | Gen-4 Out (`tok/s`) | **Gen-5 Out (`tok/s`)** | **Gen-5 Total (`tok/s`)** | vs Gen-4 / Gen-0 | Gen-4 → **Gen-5 Mean TPOT (`ms`)** | Gen-4 → **Gen-5 Med TTFT (`ms`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `c = 1` | `32.46` | `49.61` | `64.95` | **`67.75`** | **`338.75`** | **`1.04×` / `2.09×`** | `13.34` → **`13.17`** | `276.44` → **`216.38`** (`1.28×`) |
+| `c = 8` | `112.13` | `205.94` | `299.94` | **`317.40`** | **`1,587.00`** | **`1.06×` / `2.83×`** | `19.43` → **`19.17`** | `945.90` → **`790.72`** (`1.20×`) |
+| `c = 16` | `140.01` | `279.02` | `396.04` | **`430.02`** | **`2,150.10`** | **`1.09×` / `3.07×`** | `31.57` → **`29.77`** | `947.61` → **`792.64`** (`1.20×`) |
+| `c = 32` | `93.07` | `347.16` | `501.02` | **`547.15`** | **`2,735.74`** | **`1.09×` / `5.88×`** | `50.43` → **`47.10`** | `1,586.33` → **`1,356.37`** (`1.17×`) |
+| `c = 64` | `113.57` | `395.91` | `566.41` | **`611.61`** | **`3,058.05`** | **`1.08×` / `5.39×`** | `90.13` → **`85.22`** | `1,685.72` → **`1,440.00`** (`1.17×`) |
+
+### 4. Short-Context Native `DSpark (K=5)` Speculative Decoding (`in=512, out=128`, Apples-to-Apples on `zstep 8e6832e`)
+
+> Note: Commit `9b21e21` (PR #92, BF16 `engram.wkv` & FP8 scale precision fix) was merged between Gen-4 (`651395c`) and Gen-5 (`8e6832e`), improving `posix_shm_tlb_shootdown` parity (`0/64 → 23/64`) and altering synthetic-prompt speculative step count. Apples-to-apples comparisons below hold the exact `8e6832e` binary/loader fixed.
+
+| Tier (`in=512, out=128`) | Gen-0 Out (`tok/s`) | Gen-3 Out (`tok/s`) | Gen-4 (`8e6832e`) Out (`tok/s`) | **Gen-5 (`8e6832e`) Out (`tok/s`)** | **Gen-5 Total (`tok/s`)** | vs Gen-4 (`8e6832e`) / Gen-0 | Gen-4 → **Gen-5 Mean TPOT (`ms`)** | Gen-4 → **Gen-5 Med TTFT (`ms`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `dspark_c1` (`c = 1`) | `47.86` | `75.93` | `124.34` | **`132.43`** | **`662.14`** | **`1.07×` / `2.77×`** (`4.08×` vs Gen-0 non-spec) | `5.90` → **`5.87`** (`med 4.10 ms`) | `280.10` → **`220.50`** (`1.27×`) |
+| `dspark_c8` (`c = 8`) | `57.94` | `165.84` | `240.20` | **`270.59`** | **`1,352.95`** | **`1.13×` / `4.67×`** | `24.11` → **`22.55`** (`med 20.31 ms`) | `328.01` → **`268.14`** (`1.22×`) |
+
+## Correctness, Headroom & Runtime Guarantees
+
+- **Greedy Parity**: `128 / 128` (`100.0%`) exact token match on `prime_squares_table` (both standard and `DSpark K=5`), `chunked_vs_unchunked_exact_match = True`, plus `posix_shm_tlb_shootdown` improved from `0/64` to `23/64` (standard) / `19/64` (`DSpark K=5`).
+- **Zero Dynamic Recompilation**: `TRITON_RECOMPILATIONS=0`, `WATCHED_KERNELS=6` (including `sail_indexer_paged_tc`) across all 6 suites.
+- **HBM Headroom & Stability**: `free_hbm = 17.84 / 96.00 GiB` (standard) and `15.46 / 96.00 GiB` (`DSpark K=5`, **`+1.90 GiB/PPU`** more free HBM than Gen-4's `13.56 GiB` despite capturing 4 long-context CUDA Graph tiers), with **zero `Xid` hardware faults** across all 37 Gen-5 launches.

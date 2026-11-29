@@ -195,6 +195,7 @@ def test_worker_runtime_config_sail_policy_and_env_precedence(tmp_path) -> None:
         in cfg.format_log_line()
     )
     assert "sail_v4=(fmp=0,rtr=fp32,mhc_bk=legacy_2pass)" in cfg.format_log_line()
+    assert "sail_v5=(lcg=0,ar_algo=flat)" in cfg.format_log_line()
 
 
 @pytest.mark.parametrize(
@@ -297,15 +298,25 @@ def test_sail_runtime_config_single_source_of_truth() -> None:
         "ZSTEP_SAIL_AR_BLOCKS": "64",
         "ZSTEP_SAIL_AR_FUSE_MHC_POST": "1",
         "ZSTEP_SAIL_MOE_ROUTER_MODE": "ozaki_fast_fp4",
+        "ZSTEP_SAIL_MOE_PREFILL_BACKEND": "dequant_acblas_exact",
+        "ZSTEP_SAIL_ENGRAM_INDEXER_BACKEND": "fused_hggc_ozaki_tc",
         "ZSTEP_SAIL_MHC_BACKEND": "vec_1pass_ozaki",
+        "ZSTEP_SAIL_LONGCTX_GRAPHS": "1",
+        "ZSTEP_SAIL_AR_ALGO": "ring4_icn",
     }
     cfg = WorkerRuntimeConfig.from_env(env)
     assert cfg.sail == SailRuntimeConfig.from_env(env)
+    assert cfg.sail_moe_prefill_backend == "dequant_acblas_exact"
+    assert cfg.sail_engram_indexer_backend == "fused_hggc_ozaki_tc"
+    assert cfg.sail_longctx_graphs == 1
+    assert cfg.sail_ar_algo == "ring4_icn"
+    assert "sail_v5=(lcg=1,ar_algo=ring4_icn)" in cfg.format_log_line()
     policy_map = SailRuntimeConfig.policy_env_map()
     assert policy_map["ar_blocks"] == "ZSTEP_SAIL_AR_BLOCKS"
     assert policy_map["ar_fuse_mhc_post"] == "ZSTEP_SAIL_AR_FUSE_MHC_POST"
     assert policy_map["moe_router_mode"] == "ZSTEP_SAIL_MOE_ROUTER_MODE"
     assert policy_map["mhc_backend"] == "ZSTEP_SAIL_MHC_BACKEND"
+    assert policy_map["longctx_graphs"] == "ZSTEP_SAIL_LONGCTX_GRAPHS"
     assert "policy_path" not in policy_map
     assert "observe_path" not in policy_map
 
@@ -332,7 +343,11 @@ def test_sail_cuda_kernel_sources_assemble_cleanly() -> None:
     assert "__global__ void icn_allreduce_bf16_kernel(" in combined
     assert "__global__ void mxfp4_moe_gemv_gate_up_fast_kernel(" in combined
     assert "__global__ void dspark_sail_verify_prep_kernel(" in combined
+    assert "__global__ void indexer_candidate_blocks_kernel(" in combined
+    assert "__global__ void indexer_longctx_topk512_slots_kernel(" in combined
     assert "void launch_icn_allreduce_bf16_cuda(" in combined
+    assert "void launch_indexer_candidate_blocks_cuda(" in combined
+    assert "void launch_indexer_longctx_topk512_slots_cuda(" in combined
 
 
 def test_sm120_runtime_config_nebula_export_and_runner_dispatch(tmp_path) -> None:
