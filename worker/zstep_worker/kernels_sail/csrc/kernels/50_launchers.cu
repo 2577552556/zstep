@@ -1494,3 +1494,131 @@ void launch_ring4_icn_allreduce_f32_cuda(
         rank);
     ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
 }
+
+void launch_fused_qr_norm_quant_bf16_cuda(
+    void* qr_inout_ptr,
+    const void* q_norm_w_ptr,
+    void* qr_quant_out_ptr,
+    int64_t rows,
+    int q_rank,
+    int write_unquant,
+    float eps,
+    std::uintptr_t stream_handle) {
+    if (rows <= 0) return;
+    auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    fused_qr_norm_quant_bf16_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16*>(qr_inout_ptr),
+        reinterpret_cast<const __nv_bfloat16*>(q_norm_w_ptr),
+        reinterpret_cast<__nv_bfloat16*>(qr_quant_out_ptr),
+        q_rank,
+        write_unquant,
+        eps);
+    ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_fused_kv_norm_rope_quant_store_bf16_cuda(
+    const void* wkv_in_ptr,
+    const void* kv_norm_w_ptr,
+    const float* cos_sin_ptr,
+    const int32_t* positions_ptr,
+    const int64_t* swa_write_slots_ptr,
+    void* kv_arena_ptr,
+    int64_t rows,
+    int kv_dim,
+    int rope_dim,
+    int64_t layer_swa_base,
+    float eps,
+    std::uintptr_t stream_handle) {
+    if (rows <= 0) return;
+    auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    fused_kv_norm_rope_quant_store_bf16_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(wkv_in_ptr),
+        reinterpret_cast<const __nv_bfloat16*>(kv_norm_w_ptr),
+        cos_sin_ptr,
+        positions_ptr,
+        swa_write_slots_ptr,
+        reinterpret_cast<__nv_bfloat16*>(kv_arena_ptr),
+        kv_dim,
+        rope_dim,
+        layer_swa_base,
+        eps);
+    ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_fill_layer_swa_topk_i32_cuda(
+    const int32_t* base_swa_win_slots_ptr,
+    int32_t* out_topk_ptr,
+    int64_t rows,
+    int width,
+    int out_stride,
+    int32_t layer_swa_base,
+    std::uintptr_t stream_handle) {
+    const int64_t total = rows * width;
+    if (total <= 0) return;
+    auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
+    fill_layer_swa_topk_i32_kernel<<<blocks, 256, 0, stream>>>(
+        base_swa_win_slots_ptr,
+        out_topk_ptr,
+        rows,
+        width,
+        out_stride,
+        layer_swa_base);
+    ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_cand_mask_tile_union_compact_cuda(
+    const uint32_t* cand_blk_mask_ptr,
+    int32_t* active_blk_ids_out_ptr,
+    int32_t* num_active_blks_out_ptr,
+    int rows,
+    int mask_words,
+    int num_blk,
+    std::uintptr_t stream_handle) {
+    auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    cand_mask_tile_union_compact_kernel<<<1, 256, 0, stream>>>(
+        cand_blk_mask_ptr,
+        active_blk_ids_out_ptr,
+        num_active_blks_out_ptr,
+        rows,
+        mask_words,
+        num_blk);
+    ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_indexer_longctx_topk512_compact_slots_cuda(
+    const float* scores_red_ptr,
+    const uint32_t* cand_blk_mask_ptr,
+    const int32_t* active_blk_ids_ptr,
+    const int32_t* mla_bt_ptr,
+    const int64_t* row_seq_ids_ptr,
+    const int32_t* positions_ptr,
+    int32_t* shared_full_topk_ptr,
+    int64_t rows,
+    int compress_ratio,
+    int lat_pp,
+    int bt_width,
+    int compact_c,
+    int mla_arena_base,
+    int cand_block_size,
+    int mask_words,
+    std::uintptr_t stream_handle) {
+    if (rows <= 0) return;
+    auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    indexer_longctx_topk512_compact_slots_kernel<<<static_cast<unsigned>(rows), 512, 0, stream>>>(
+        scores_red_ptr,
+        cand_blk_mask_ptr,
+        active_blk_ids_ptr,
+        mla_bt_ptr,
+        row_seq_ids_ptr,
+        positions_ptr,
+        shared_full_topk_ptr,
+        compress_ratio,
+        lat_pp,
+        bt_width,
+        compact_c,
+        mla_arena_base,
+        cand_block_size,
+        mask_words);
+    ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
+}

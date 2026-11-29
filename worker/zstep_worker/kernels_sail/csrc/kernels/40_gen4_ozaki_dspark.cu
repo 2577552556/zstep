@@ -1287,13 +1287,14 @@ __global__ void indexer_longctx_topk512_slots_kernel(
     int use_cand_mask,
     int cand_block_size,
     int mask_words) {
-    __shared__ int s_hist[16][256];
+    __shared__ int s_hist[2048];
     __shared__ int32_t s_idx[512];
     __shared__ int s_warp_eq[16];
     __shared__ int s_warp_eq_off[16];
     __shared__ int s_warp_tk[16];
     __shared__ int s_warp_tk_off[16];
     __shared__ int s_chosen_bin;
+    __shared__ int s_chosen_cnt;
     __shared__ int s_rem_after;
     __shared__ int s_chunk_eq_total;
     __shared__ int s_chunk_tk_total;
@@ -1330,13 +1331,21 @@ __global__ void indexer_longctx_topk512_slots_kernel(
         return;
     }
 
+    // Gen-6 R2: 11-bit + 11-bit + conditional 10-bit exact radix top-512 (2 passes for >99% rows)
     uint32_t prefix = 0U;
     int rem = 512;
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - 8 * pass;
-        const uint32_t prefix_mask = (pass == 0) ? 0U : (~0U << (shift + 8));
-        for (int b = lane; b < 256; b += 32) {
-            s_hist[warp][b] = 0;
+    const int shifts[3] = {21, 10, 0};
+    const int nbins_arr[3] = {2048, 2048, 1024};
+    const uint32_t bmasks[3] = {0x7FFU, 0x7FFU, 0x3FFU};
+    const uint32_t pmasks[3] = {0U, ~0U << 21, ~0U << 10};
+
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = shifts[pass];
+        const int nbins = nbins_arr[pass];
+        const uint32_t bmask = bmasks[pass];
+        const uint32_t prefix_mask = pmasks[pass];
+        for (int b = tid; b < nbins; b += 512) {
+            s_hist[b] = 0;
         }
         __syncthreads();
 
@@ -1349,47 +1358,43 @@ __global__ void indexer_longctx_topk512_slots_kernel(
                 : -1.0e30f;
             const uint32_t u = in_bounds ? float_to_sortable_u32(sc) : 0U;
             const bool active = in_bounds && ((u & prefix_mask) == prefix);
-            const int bin = static_cast<int>((u >> shift) & 0xFFU);
+            const int bin = static_cast<int>((u >> shift) & bmask);
             const int b0 = __shfl_sync(0xFFFFFFFFU, bin, 0);
             const uint32_t same = __ballot_sync(0xFFFFFFFFU, active && (bin == b0));
             if (same == 0xFFFFFFFFU) {
                 if (lane == 0) {
-                    s_hist[warp][b0] += 32;
+                    atomicAdd(&s_hist[b0], 32);
                 }
             } else if (active) {
-                atomicAdd(&s_hist[warp][bin], 1);
+                atomicAdd(&s_hist[bin], 1);
             }
-        }
-        __syncthreads();
-
-        if (tid < 256) {
-            int sum_bin = 0;
-            #pragma unroll
-            for (int w = 0; w < 16; ++w) {
-                sum_bin += s_hist[w][tid];
-            }
-            s_hist[0][tid] = sum_bin;
         }
         __syncthreads();
 
         if (tid == 0) {
             int acc = 0;
             int chosen = 0;
-            for (int bin = 255; bin >= 0; --bin) {
-                const int cnt = s_hist[0][bin];
+            int chosen_cnt = 0;
+            for (int bin = nbins - 1; bin >= 0; --bin) {
+                const int cnt = s_hist[bin];
                 if (acc + cnt >= rem) {
                     chosen = bin;
+                    chosen_cnt = cnt;
                     break;
                 }
                 acc += cnt;
             }
             s_chosen_bin = chosen;
+            s_chosen_cnt = chosen_cnt;
             s_rem_after = rem - acc;
         }
         __syncthreads();
 
         prefix |= (static_cast<uint32_t>(s_chosen_bin) << shift);
         rem = s_rem_after;
+        if (s_chosen_cnt <= rem) {
+            break;
+        }
     }
 
     const uint32_t thresh_u = prefix;
@@ -1446,6 +1451,262 @@ __global__ void indexer_longctx_topk512_slots_kernel(
             const int dst_pos = out_cnt + s_warp_tk_off[warp] + __popc(tk_ballot & lower_mask);
             if (dst_pos < 512) {
                 s_idx[dst_pos] = (u > valid_min_u) ? c : -1;
+            }
+        }
+        out_cnt += s_chunk_tk_total;
+        tie_rem = max(0, tie_rem - s_chunk_eq_total);
+        __syncthreads();
+    }
+
+    const int32_t c_pick = s_idx[tid];
+    int32_t slot = -1;
+    if (c_pick >= 0 && c_pick < comp_len) {
+        const int p_col = c_pick / lat_pp;
+        const int32_t phys_p =
+            (p_col < bt_width) ? mla_bt[seq_id * bt_width + p_col] : 0;
+        if (phys_p > 0) {
+            slot = mla_arena_base + phys_p * lat_pp + (c_pick - p_col * lat_pp);
+        }
+    }
+    out_topk[tid] = slot;
+}
+
+// Gen-6: bitwise-OR `cand_blk_mask_u32` across `[rows, mask_words]` and compact active block IDs
+// in ascending order into `active_blk_ids_out` + `num_active_blks_out[0]`.
+__global__ void cand_mask_tile_union_compact_kernel(
+    const uint32_t* __restrict__ cand_blk_mask_u32,
+    int32_t* __restrict__ active_blk_ids_out,
+    int32_t* __restrict__ num_active_blks_out,
+    int rows,
+    int mask_words,
+    int num_blk) {
+    __shared__ uint32_t s_union[256];
+    const int tid = threadIdx.x;
+    for (int w = tid; w < mask_words; w += blockDim.x) {
+        uint32_t acc = 0U;
+        for (int r = 0; r < rows; ++r) {
+            acc |= cand_blk_mask_u32[static_cast<int64_t>(r) * mask_words + w];
+        }
+        s_union[w] = acc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int out_n = 0;
+        for (int w = 0; w < mask_words; ++w) {
+            uint32_t m = s_union[w];
+            while (m != 0U) {
+                const int bit = __ffs(static_cast<int>(m)) - 1;
+                const int blk = (w << 5) + bit;
+                if (blk < num_blk) {
+                    active_blk_ids_out[out_n++] = blk;
+                }
+                m &= (m - 1U);
+            }
+        }
+        num_active_blks_out[0] = out_n;
+    }
+}
+
+__device__ __forceinline__ float load_compact_masked_indexer_score(
+    const float* __restrict__ row_sc,
+    const uint32_t* __restrict__ row_cand,
+    int ci,
+    int orig_blk,
+    int orig_c,
+    int comp_len,
+    int mask_words) {
+    if (orig_c >= comp_len) return -1.0e20f;
+    if (row_cand != nullptr) {
+        const int w = orig_blk >> 5;
+        if (w >= mask_words || ((row_cand[w] >> (orig_blk & 31)) & 1U) == 0U) {
+            return -1.0e20f;
+        }
+    }
+    return row_sc[ci];
+}
+
+// Gen-6: Exact radix top-512 over compact candidate-block scores (`[rows, compact_c]`).
+__global__ void indexer_longctx_topk512_compact_slots_kernel(
+    const float* __restrict__ scores_red,
+    const uint32_t* __restrict__ cand_blk_mask_u32,
+    const int32_t* __restrict__ active_blk_ids,
+    const int32_t* __restrict__ mla_bt,
+    const int64_t* __restrict__ row_seq_ids,
+    const int32_t* __restrict__ positions,
+    int32_t* __restrict__ shared_full_topk,
+    int compress_ratio,
+    int lat_pp,
+    int bt_width,
+    int compact_c,
+    int mla_arena_base,
+    int cand_block_size,
+    int mask_words) {
+    __shared__ int s_hist[16][256];
+    __shared__ int32_t s_idx[512];
+    __shared__ int s_warp_eq[16];
+    __shared__ int s_warp_eq_off[16];
+    __shared__ int s_warp_tk[16];
+    __shared__ int s_warp_tk_off[16];
+    __shared__ int s_chosen_bin;
+    __shared__ int s_rem_after;
+    __shared__ int s_chunk_eq_total;
+    __shared__ int s_chunk_tk_total;
+
+    const int64_t row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int comp_len = max(0, (positions[row] + 1) / compress_ratio);
+    const int64_t seq_id = row_seq_ids[row];
+    const float* row_sc = scores_red + row * compact_c;
+    const uint32_t* row_cand =
+        (cand_blk_mask_u32 != nullptr) ? (cand_blk_mask_u32 + row * mask_words) : nullptr;
+    int32_t* out_topk = shared_full_topk + row * 640 + 128;
+
+    if (compact_c <= 512) {
+        int32_t slot = -1;
+        if (tid < compact_c) {
+            const int orig_blk = active_blk_ids[tid / cand_block_size];
+            const int orig_c = orig_blk * cand_block_size + (tid % cand_block_size);
+            const float sc = load_compact_masked_indexer_score(
+                row_sc, row_cand, tid, orig_blk, orig_c, comp_len, mask_words);
+            if (sc > -1.0e19f) {
+                const int p_col = orig_c / lat_pp;
+                const int32_t phys_p =
+                    (p_col < bt_width) ? mla_bt[seq_id * bt_width + p_col] : 0;
+                if (phys_p > 0) {
+                    slot = mla_arena_base + phys_p * lat_pp + (orig_c - p_col * lat_pp);
+                }
+            }
+        }
+        out_topk[tid] = slot;
+        return;
+    }
+
+    uint32_t prefix = 0U;
+    int rem = 512;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        const uint32_t prefix_mask = (pass == 0) ? 0U : (~0U << (shift + 8));
+        for (int b = lane; b < 256; b += 32) {
+            s_hist[warp][b] = 0;
+        }
+        __syncthreads();
+
+        for (int c_base = 0; c_base < compact_c; c_base += 512) {
+            const int ci = c_base + tid;
+            const bool in_bounds = ci < compact_c;
+            float sc = -1.0e30f;
+            if (in_bounds) {
+                const int orig_blk = active_blk_ids[ci / cand_block_size];
+                const int orig_c = orig_blk * cand_block_size + (ci % cand_block_size);
+                sc = load_compact_masked_indexer_score(
+                    row_sc, row_cand, ci, orig_blk, orig_c, comp_len, mask_words);
+            }
+            const uint32_t u = in_bounds ? float_to_sortable_u32(sc) : 0U;
+            const bool active = in_bounds && ((u & prefix_mask) == prefix);
+            const int bin = static_cast<int>((u >> shift) & 0xFFU);
+            const int b0 = __shfl_sync(0xFFFFFFFFU, bin, 0);
+            const uint32_t same = __ballot_sync(0xFFFFFFFFU, active && (bin == b0));
+            if (same == 0xFFFFFFFFU) {
+                if (lane == 0) {
+                    s_hist[warp][b0] += 32;
+                }
+            } else if (active) {
+                atomicAdd(&s_hist[warp][bin], 1);
+            }
+        }
+        __syncthreads();
+
+        if (tid < 256) {
+            int sum_bin = 0;
+            #pragma unroll
+            for (int w = 0; w < 16; ++w) {
+                sum_bin += s_hist[w][tid];
+            }
+            s_hist[0][tid] = sum_bin;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int acc = 0;
+            int chosen = 0;
+            for (int bin = 255; bin >= 0; --bin) {
+                const int cnt = s_hist[0][bin];
+                if (acc + cnt >= rem) {
+                    chosen = bin;
+                    break;
+                }
+                acc += cnt;
+            }
+            s_chosen_bin = chosen;
+            s_rem_after = rem - acc;
+        }
+        __syncthreads();
+
+        prefix |= (static_cast<uint32_t>(s_chosen_bin) << shift);
+        rem = s_rem_after;
+    }
+
+    const uint32_t thresh_u = prefix;
+    const uint32_t valid_min_u = float_to_sortable_u32(-1.0e19f);
+    const uint32_t lower_mask = (lane == 0) ? 0U : ((1U << lane) - 1U);
+    s_idx[tid] = -1;
+    __syncthreads();
+
+    int out_cnt = 0;
+    int tie_rem = rem;
+    for (int c_base = 0; c_base < compact_c && out_cnt < 512; c_base += 512) {
+        const int ci = c_base + tid;
+        const bool in_bounds = ci < compact_c;
+        int orig_c = -1;
+        float sc = -1.0e30f;
+        if (in_bounds) {
+            const int orig_blk = active_blk_ids[ci / cand_block_size];
+            orig_c = orig_blk * cand_block_size + (ci % cand_block_size);
+            sc = load_compact_masked_indexer_score(
+                row_sc, row_cand, ci, orig_blk, orig_c, comp_len, mask_words);
+        }
+        const uint32_t u = in_bounds ? float_to_sortable_u32(sc) : 0U;
+        const bool is_gt = in_bounds && (u > thresh_u);
+        const bool is_eq = in_bounds && (u == thresh_u);
+
+        const uint32_t eq_ballot = __ballot_sync(0xFFFFFFFFU, is_eq);
+        if (lane == 0) s_warp_eq[warp] = __popc(eq_ballot);
+        __syncthreads();
+        if (tid == 0) {
+            int run = 0;
+            for (int w = 0; w < 16; ++w) {
+                const int v = s_warp_eq[w];
+                s_warp_eq_off[w] = run;
+                run += v;
+            }
+            s_chunk_eq_total = run;
+        }
+        __syncthreads();
+
+        const int local_eq_rank = s_warp_eq_off[warp] + __popc(eq_ballot & lower_mask);
+        const bool take = is_gt || (is_eq && (local_eq_rank < tie_rem));
+
+        const uint32_t tk_ballot = __ballot_sync(0xFFFFFFFFU, take);
+        if (lane == 0) s_warp_tk[warp] = __popc(tk_ballot);
+        __syncthreads();
+        if (tid == 0) {
+            int run = 0;
+            for (int w = 0; w < 16; ++w) {
+                const int v = s_warp_tk[w];
+                s_warp_tk_off[w] = run;
+                run += v;
+            }
+            s_chunk_tk_total = run;
+        }
+        __syncthreads();
+
+        if (take) {
+            const int dst_pos = out_cnt + s_warp_tk_off[warp] + __popc(tk_ballot & lower_mask);
+            if (dst_pos < 512) {
+                s_idx[dst_pos] = (u > valid_min_u) ? orig_c : -1;
             }
         }
         out_cnt += s_chunk_tk_total;

@@ -87,6 +87,66 @@ void launch_ring4_icn_allreduce_f32_cuda(
     int threads,
     std::uintptr_t stream_handle);
 
+void launch_fused_qr_norm_quant_bf16_cuda(
+    void* qr_inout_ptr,
+    const void* q_norm_w_ptr,
+    void* qr_quant_out_ptr,
+    int64_t rows,
+    int q_rank,
+    int write_unquant,
+    float eps,
+    std::uintptr_t stream_handle);
+
+void launch_fused_kv_norm_rope_quant_store_bf16_cuda(
+    const void* wkv_in_ptr,
+    const void* kv_norm_w_ptr,
+    const float* cos_sin_ptr,
+    const int32_t* positions_ptr,
+    const int64_t* swa_write_slots_ptr,
+    void* kv_arena_ptr,
+    int64_t rows,
+    int kv_dim,
+    int rope_dim,
+    int64_t layer_swa_base,
+    float eps,
+    std::uintptr_t stream_handle);
+
+void launch_fill_layer_swa_topk_i32_cuda(
+    const int32_t* base_swa_win_slots_ptr,
+    int32_t* out_topk_ptr,
+    int64_t rows,
+    int width,
+    int out_stride,
+    int32_t layer_swa_base,
+    std::uintptr_t stream_handle);
+
+void launch_cand_mask_tile_union_compact_cuda(
+    const uint32_t* cand_blk_mask_ptr,
+    int32_t* active_blk_ids_out_ptr,
+    int32_t* num_active_blks_out_ptr,
+    int rows,
+    int mask_words,
+    int num_blk,
+    std::uintptr_t stream_handle);
+
+void launch_indexer_longctx_topk512_compact_slots_cuda(
+    const float* scores_red_ptr,
+    const uint32_t* cand_blk_mask_ptr,
+    const int32_t* active_blk_ids_ptr,
+    const int32_t* mla_bt_ptr,
+    const int64_t* row_seq_ids_ptr,
+    const int32_t* positions_ptr,
+    int32_t* shared_full_topk_ptr,
+    int64_t rows,
+    int compress_ratio,
+    int lat_pp,
+    int bt_width,
+    int compact_c,
+    int mla_arena_base,
+    int cand_block_size,
+    int mask_words,
+    std::uintptr_t stream_handle);
+
 void launch_mhc_vec_single_splitk_bf16_cuda(
     const void* x_ptr,
     const float* hc_fn_ptr,
@@ -2133,5 +2193,128 @@ void launch_ring4_icn_allreduce_f32(
         static_cast<int>(rank),
         static_cast<int>(blocks),
         static_cast<int>(threads),
+        stream_handle);
+}
+
+void launch_fused_qr_norm_quant_bf16(
+    torch::Tensor qr_inout,
+    torch::Tensor q_norm_w,
+    torch::Tensor qr_quant_out,
+    int64_t write_unquant,
+    double eps,
+    std::uintptr_t stream_handle) {
+    TORCH_CHECK(qr_inout.is_cuda() && qr_inout.dim() == 2 && qr_inout.is_contiguous(), "qr_inout");
+    const int64_t rows = qr_inout.size(0);
+    if (rows == 0) return;
+    launch_fused_qr_norm_quant_bf16_cuda(
+        qr_inout.data_ptr(),
+        q_norm_w.data_ptr(),
+        qr_quant_out.data_ptr(),
+        rows,
+        static_cast<int>(qr_inout.size(1)),
+        static_cast<int>(write_unquant),
+        static_cast<float>(eps),
+        stream_handle);
+}
+
+void launch_fused_kv_norm_rope_quant_store_bf16(
+    torch::Tensor wkv_in,
+    torch::Tensor kv_norm_w,
+    torch::Tensor cos_sin,
+    torch::Tensor positions,
+    torch::Tensor swa_write_slots,
+    torch::Tensor kv_arena,
+    int64_t rope_dim,
+    int64_t layer_swa_base,
+    double eps,
+    std::uintptr_t stream_handle) {
+    TORCH_CHECK(wkv_in.is_cuda() && wkv_in.dim() == 2 && wkv_in.is_contiguous(), "wkv_in");
+    const int64_t rows = wkv_in.size(0);
+    if (rows == 0) return;
+    launch_fused_kv_norm_rope_quant_store_bf16_cuda(
+        wkv_in.data_ptr(),
+        kv_norm_w.data_ptr(),
+        cos_sin.data_ptr<float>(),
+        positions.data_ptr<int32_t>(),
+        swa_write_slots.data_ptr<int64_t>(),
+        kv_arena.data_ptr(),
+        rows,
+        static_cast<int>(wkv_in.size(1)),
+        static_cast<int>(rope_dim),
+        layer_swa_base,
+        static_cast<float>(eps),
+        stream_handle);
+}
+
+void launch_fill_layer_swa_topk_i32(
+    torch::Tensor base_swa_win_slots,
+    torch::Tensor out_topk,
+    int64_t layer_swa_base,
+    std::uintptr_t stream_handle) {
+    TORCH_CHECK(base_swa_win_slots.is_cuda() && base_swa_win_slots.dim() == 2 && base_swa_win_slots.is_contiguous(), "base_swa_win_slots");
+    TORCH_CHECK(out_topk.is_cuda() && out_topk.dim() == 2 && out_topk.is_contiguous(), "out_topk");
+    const int64_t rows = base_swa_win_slots.size(0);
+    if (rows == 0) return;
+    launch_fill_layer_swa_topk_i32_cuda(
+        base_swa_win_slots.data_ptr<int32_t>(),
+        out_topk.data_ptr<int32_t>(),
+        rows,
+        static_cast<int>(base_swa_win_slots.size(1)),
+        static_cast<int>(out_topk.size(1)),
+        static_cast<int32_t>(layer_swa_base),
+        stream_handle);
+}
+
+void launch_cand_mask_tile_union_compact(
+    torch::Tensor cand_blk_mask,
+    torch::Tensor active_blk_ids_out,
+    torch::Tensor num_active_blks_out,
+    int64_t num_blk,
+    std::uintptr_t stream_handle) {
+    TORCH_CHECK(cand_blk_mask.is_cuda() && cand_blk_mask.dim() == 2 && cand_blk_mask.is_contiguous(), "cand_blk_mask");
+    launch_cand_mask_tile_union_compact_cuda(
+        reinterpret_cast<const uint32_t*>(cand_blk_mask.data_ptr<int32_t>()),
+        active_blk_ids_out.data_ptr<int32_t>(),
+        num_active_blks_out.data_ptr<int32_t>(),
+        static_cast<int>(cand_blk_mask.size(0)),
+        static_cast<int>(cand_blk_mask.size(1)),
+        static_cast<int>(num_blk),
+        stream_handle);
+}
+
+void launch_indexer_longctx_topk512_compact_slots(
+    torch::Tensor scores_red,
+    torch::Tensor cand_blk_mask,
+    torch::Tensor active_blk_ids,
+    torch::Tensor mla_bt,
+    torch::Tensor row_seq_ids,
+    torch::Tensor positions,
+    torch::Tensor shared_full_topk,
+    int64_t compress_ratio,
+    int64_t lat_pp,
+    int64_t bt_width,
+    int64_t compact_c,
+    int64_t mla_arena_base,
+    int64_t cand_block_size,
+    std::uintptr_t stream_handle) {
+    TORCH_CHECK(scores_red.is_cuda() && scores_red.dim() == 2 && scores_red.is_contiguous(), "scores_red");
+    const int64_t rows = scores_red.size(0);
+    if (rows == 0) return;
+    launch_indexer_longctx_topk512_compact_slots_cuda(
+        scores_red.data_ptr<float>(),
+        reinterpret_cast<const uint32_t*>(cand_blk_mask.data_ptr<int32_t>()),
+        active_blk_ids.data_ptr<int32_t>(),
+        mla_bt.data_ptr<int32_t>(),
+        row_seq_ids.data_ptr<int64_t>(),
+        positions.data_ptr<int32_t>(),
+        shared_full_topk.data_ptr<int32_t>(),
+        rows,
+        static_cast<int>(compress_ratio),
+        static_cast<int>(lat_pp),
+        static_cast<int>(bt_width),
+        static_cast<int>(compact_c),
+        static_cast<int>(mla_arena_base),
+        static_cast<int>(cand_block_size),
+        static_cast<int>(cand_blk_mask.size(1)),
         stream_handle);
 }

@@ -15,8 +15,9 @@
   "mhc_split_k": 8,
   "mhc_fused_max_rows": 256,
   "mhc_backend": "vec_1pass_ozaki",
-  "qkv_fusion_mode": "separate",
+  "qkv_fusion_mode": "fused_epilogue_exact",
   "engram_indexer_backend": "fused_hggc_ozaki_tc",
   "lm_head_dtype": "bf16",
-  "longctx_graphs": 1
+  "longctx_graphs": 2,
+  "indexer_candidate_sparse": 0
 }

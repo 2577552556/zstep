@@ -202,6 +202,7 @@ class WorkerRuntimeConfig:
     sail_mhc_backend: str = "legacy_2pass"
     sail_longctx_graphs: int = 0
     sail_ar_algo: str = "flat"
+    sail_indexer_candidate_sparse: int = 0
     sail_observe_path: str = ""
 
     @classmethod
@@ -416,6 +417,7 @@ class WorkerRuntimeConfig:
             sail_mhc_backend=sail.mhc_backend,
             sail_longctx_graphs=sail.longctx_graphs,
             sail_ar_algo=sail.ar_algo,
+            sail_indexer_candidate_sparse=sail.indexer_candidate_sparse,
             sail_observe_path=sail.observe_path,
         )
 
@@ -477,6 +479,7 @@ class WorkerRuntimeConfig:
             mhc_backend=self.sail_mhc_backend,
             longctx_graphs=self.sail_longctx_graphs,
             ar_algo=self.sail_ar_algo,
+            indexer_candidate_sparse=self.sail_indexer_candidate_sparse,
             observe_path=self.sail_observe_path,
         )
 
