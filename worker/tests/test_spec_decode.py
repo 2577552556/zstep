@@ -475,3 +475,51 @@ def test_ragged_verify_graph_eligibility_and_packing() -> None:
     assert pos_buf[8:12].tolist() == [300, 301, 302, 303]
 
 
+def test_long_context_ragged_verify_graph_and_dspark_routing() -> None:
+    """Ragged verify graph accepts 32K/100K sequences when bounded by long max_model_len,
+    and DSpark drafter routes fused post-verify lookup cleanly between short and long sets."""
+    from zstep_worker.models.deepseek_v41 import DeepSeekV41StepRunner
+    from zstep_worker.models.deepseek_v41_dspark import DeepSeekV41DSparkDrafter
+
+    q_start = np.array([0, 6, 10], dtype=np.int32)
+    q_lens = np.array([6, 4], dtype=np.int32)
+    pos = np.array(
+        [32768, 32769, 32770, 32771, 32772, 32773, 99990, 99991, 99992, 99993],
+        dtype=np.int32,
+    )
+    seq_lens = np.array([32774, 99994], dtype=np.int32)
+    sample_rows = np.arange(10, dtype=np.int32)
+
+    assert not DeepSeekV41StepRunner._can_use_ragged_verify_graph(
+        q_start_np=q_start,
+        q_lens=q_lens,
+        pos_np=pos,
+        seq_lens_np=seq_lens,
+        sample_rows_np=sample_rows,
+        total_tokens=10,
+        width=6,
+        max_seq_len=16384,
+        bt_width=832,
+    )
+    assert DeepSeekV41StepRunner._can_use_ragged_verify_graph(
+        q_start_np=q_start,
+        q_lens=q_lens,
+        pos_np=pos,
+        seq_lens_np=seq_lens,
+        sample_rows_np=sample_rows,
+        total_tokens=10,
+        width=6,
+        max_seq_len=106496,
+        bt_width=832,
+    )
+
+    drafter = object.__new__(DeepSeekV41DSparkDrafter)
+    drafter.post_verify_draft_graphs = {20: object()}
+    drafter.post_verify_long_draft_graphs = {10: object()}
+    assert drafter.has_fused_post_verify_graph(20, is_long=False) is True
+    assert drafter.has_fused_post_verify_graph(20, is_long=True) is False
+    assert drafter.has_fused_post_verify_graph(10, is_long=True) is True
+    assert drafter.has_fused_post_verify_graph(10, is_long=False) is False
+
+
+
