@@ -1494,7 +1494,52 @@ def install_sm120_dsa_indexer_patches() -> bool:
             return orig_forward_cuda(self, hidden_states, q_quant, k, weights)
 
         attn_metadata_narrowed = attn_metadata.get(self.k_cache.prefix)
-        if attn_metadata_narrowed is None or attn_metadata_narrowed.num_decodes <= 0:
+        if attn_metadata_narrowed is None:
+            return orig_forward_cuda(self, hidden_states, q_quant, k, weights)
+        if attn_metadata_narrowed.num_decodes <= 0:
+            if (
+                attn_metadata_narrowed.num_prefills > 0
+                and getattr(attn_metadata_narrowed, "prefill", None) is not None
+                and not self.use_fp4_cache
+                and self.candidate_blocks is not None
+                and not self.candidate_write
+                and self.candidate_block_size == 8
+                and not torch.cuda.is_current_stream_capturing()
+                and getattr(sai, "_zstep_sm120_candidate_mqa_patched", False)
+            ):
+                q_vals, q_sc = (
+                    (q_quant[0], q_quant[1])
+                    if isinstance(q_quant, tuple)
+                    else (q_quant, None)
+                )
+                return sai.sparse_attn_indexer(
+                    hidden_states,
+                    sai._encode_layer_name(self.k_cache.prefix),
+                    self.k_cache.kv_cache,
+                    q_vals,
+                    q_sc,
+                    k,
+                    weights,
+                    self.quant_block_size,
+                    self.scale_fmt,
+                    self.topk_tokens,
+                    self.head_dim,
+                    self.max_model_len,
+                    self.max_total_seq_len,
+                    self.topk_indices_buffer,
+                    self.skip_k_cache_insert,
+                    self.use_pcp,
+                    sai._encode_layer_name(self.dense_mha_metadata_layer_name),
+                    False,
+                    self.dcp_rank,
+                    self.dcp_world_size,
+                    self.cp_kv_cache_interleave_size,
+                    getattr(self, "skip_topk_buffer_clear", False),
+                    self.candidate_blocks,
+                    self.candidate_block_size,
+                    False,
+                    getattr(self, "topk_backend", "auto"),
+                )
             return orig_forward_cuda(self, hidden_states, q_quant, k, weights)
 
         decode_metadata = attn_metadata_narrowed.decode

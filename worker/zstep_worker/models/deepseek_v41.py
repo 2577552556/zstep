@@ -2281,7 +2281,13 @@ class DeepSeekV41StepRunner:
         self._h2d_done_event.record(main_s)
 
         input_ids_full = self.token_ids_gpu[:total_tokens]
-        hidden_full = dsv4_core.embed_input_ids(input_ids_full)
+        # Embed per microbatch (<=4096 tokens each) so VocabParallelEmbedding's
+        # AllReduce stays on fast PXB SHM instead of falling back to NCCL at 8192 tokens,
+        # and avoid allocating + copying a full [total_tokens, hidden] intermediate.
+        xs = [
+            dsv4_core.embed_input_ids(input_ids_full[:mid]).contiguous(),
+            dsv4_core.embed_input_ids(input_ids_full[mid:]).contiguous(),
+        ]
         if dsv4_core.use_mega_moe:
             input_ids_full = input_ids_full.to(torch.int64)
 
@@ -2307,8 +2313,6 @@ class DeepSeekV41StepRunner:
                 engram_hashes, dp_shared_memory=dsv4_core.engram_dp_shared_memory
             )
 
-        xs = [hidden_full[:mid].contiguous(), hidden_full[mid:].contiguous()]
-        del hidden_full
         poss = [positions_full[:mid], positions_full[mid:]]
         ids_u = [input_ids_full[:mid], input_ids_full[mid:]]
         if dsv4_core.use_mega_moe:
