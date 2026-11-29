@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import ctypes
 from datetime import timedelta
 import gc
@@ -339,6 +339,16 @@ class RuntimeLoop:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.runtime_config: WorkerRuntimeConfig = WorkerRuntimeConfig.from_env()
+        self.runtime_config.apply_flashinfer_attention_env()
+        if not self.runtime_config.is_sail_backend():
+            with suppress(ImportError):
+                from zstep_worker.kernels_sm120.nvfp4_attn_preprocess import (
+                    maybe_install_flashinfer_nvfp4_preprocess_patch,
+                )
+
+                maybe_install_flashinfer_nvfp4_preprocess_patch(
+                    legacy_preprocess=self.runtime_config.sm120_nvfp4_legacy_preprocess
+                )
         if args.rank == 0:
             print(self.runtime_config.format_log_line(), flush=True)
         # Pin host CPU affinity to this rank's PCIe NUMA domain BEFORE touching SHM or CUDA.
@@ -363,46 +373,18 @@ class RuntimeLoop:
         self._watchdog_thread.start()
         try:
             self.model_type = _probe_model_type(args.model_dir)
-            if args.model_dir and self.model_type == "deepseek_v41":
+            if args.model_dir:
                 import torch
 
-                use_sail = self.runtime_config.backend == "sail"
-                if self.runtime_config.backend == "auto":
-                    cap = torch.cuda.get_device_capability(args.rank)
-                    use_sail = cap != (12, 0)
-                if use_sail:
-                    from zstep_worker.models.deepseek_v41_sail import (
-                        DeepSeekV41SailStepRunner,
-                    )
+                from zstep_worker.models import instantiate_step_runner
 
-                    self.runner = DeepSeekV41SailStepRunner(
-                        model_dir=Path(args.model_dir),
-                        rank=args.rank,
-                        bridge=self.bridge,
-                        dist_init_file=args.dist_init_file,
-                        allreduce_name=args.allreduce_name,
-                        allreduce_blocks=args.allreduce_blocks,
-                        allreduce_threads=args.allreduce_threads,
-                        num_kv_pages=args.num_kv_pages,
-                        runtime_config=self.runtime_config,
-                    )
-                else:
-                    from zstep_worker.models.deepseek_v41 import DeepSeekV41StepRunner
-
-                    self.runner = DeepSeekV41StepRunner(
-                        model_dir=Path(args.model_dir),
-                        rank=args.rank,
-                        bridge=self.bridge,
-                        dist_init_file=args.dist_init_file,
-                        allreduce_name=args.allreduce_name,
-                        allreduce_blocks=args.allreduce_blocks,
-                        allreduce_threads=args.allreduce_threads,
-                        num_kv_pages=args.num_kv_pages,
-                    )
-            elif args.model_dir:
-                from zstep_worker.models.qwen35_moe import Qwen35MoeStepRunner
-
-                self.runner = Qwen35MoeStepRunner(
+                dev_cap = (
+                    torch.cuda.get_device_capability(args.rank)
+                    if self.runtime_config.backend == "auto"
+                    else None
+                )
+                self.runner = instantiate_step_runner(
+                    model_type=self.model_type,
                     model_dir=Path(args.model_dir),
                     rank=args.rank,
                     bridge=self.bridge,
@@ -411,6 +393,8 @@ class RuntimeLoop:
                     allreduce_blocks=args.allreduce_blocks,
                     allreduce_threads=args.allreduce_threads,
                     num_kv_pages=args.num_kv_pages,
+                    runtime_config=self.runtime_config,
+                    device_capability=dev_cap,
                 )
             else:
                 self.runner = MicroStep(args, self.bridge)
@@ -514,52 +498,20 @@ class RuntimeLoop:
 
         watched_kernels: list[tuple[str, object]] = []
         if getattr(self.runner, "backend_name", "") != "sail":
-            try:
-                from zstep_worker.kernels_sm120.moe_router import (
-                    dsv41_sqrt_softplus_topk_kernel,
-                )
-                from zstep_worker.kernels_sm120.norm_quant import (
-                    rmsnorm_quantize_mxfp8_group32_kernel,
-                )
+            from zstep_worker.kernels_sm120 import watched_sm120_triton_kernels
 
-                watched_kernels.extend(
-                    [
-                        ("norm_mxfp8", rmsnorm_quantize_mxfp8_group32_kernel),
-                        ("router_dsv41", dsv41_sqrt_softplus_topk_kernel),
-                    ]
+            watched_kernels.extend(
+                watched_sm120_triton_kernels(
+                    self.model_type if self.args.model_dir else None,
+                    require_core=bool(
+                        self.args.model_dir or isinstance(self.runner, MicroStep)
+                    ),
                 )
-            except ModuleNotFoundError:
-                if self.args.model_dir or isinstance(self.runner, MicroStep):
-                    raise
+            )
         if self.args.model_dir and self.model_type == "deepseek_v41":
             extra_watched = getattr(self.runner, "watched_triton_kernels", None)
             if callable(extra_watched):
                 watched_kernels.extend(extra_watched())
-        elif self.args.model_dir:
-            from zstep_worker.kernels_sm120 import qwen35_ops
-
-            watched_kernels.extend(
-                [
-                    ("zc_rmsnorm", qwen35_ops._zero_centered_rmsnorm_kernel),
-                    ("fused_add_zc_rmsnorm", qwen35_ops._fused_add_zero_centered_rmsnorm_kernel),
-                    ("attn_prologue", qwen35_ops._qwen35_attn_prologue_kernel),
-                    ("gqa_decode_splitk", qwen35_ops._paged_gqa_decode_splitk_kernel),
-                    ("gqa_decode_reduce", qwen35_ops._paged_gqa_decode_reduce_gated_kernel),
-                    ("gqa_prefill", qwen35_ops._paged_gqa_prefill_varlen_gated_kernel),
-                    ("conv1d_decode", qwen35_ops._causal_conv1d_decode_kernel),
-                    ("conv1d_prefill", qwen35_ops._causal_conv1d_prefill_varlen_kernel),
-                    ("gdn_decode", qwen35_ops._gated_delta_decode_kernel),
-                    ("gdn_prefill", qwen35_ops._gated_delta_prefill_varlen_kernel),
-                    ("rmsnorm_gated", qwen35_ops._rmsnorm_gated_silu_kernel),
-                    ("moe_router_shared", qwen35_ops._router_softmax256_topk8_and_shared_act_kernel),
-                    ("moe_gate_up", qwen35_ops._fused_moe_gate_up_silu_kernel),
-                    ("moe_down", qwen35_ops._fused_moe_down_kernel),
-                    ("moe_combine", qwen35_ops._moe_combine_top8_and_shared_kernel),
-                    ("moe_gate_up_gemv", qwen35_ops._moe_gate_up_silu_gemv_kernel),
-                    ("moe_down_combine_gemv", qwen35_ops._moe_down_combine_gemv_kernel),
-                    ("skinny_linear", qwen35_ops._skinny_linear_kernel),
-                ]
-            )
 
         poller = select.poll()
         poller.register(self.args.plan_fd, select.POLLIN)

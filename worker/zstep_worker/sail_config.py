@@ -16,7 +16,8 @@ import json
 import os
 from pathlib import Path
 
-VALID_SAIL_BACKENDS = frozenset({"auto", "sail", "sm120"})
+VALID_WORKER_BACKENDS = frozenset({"auto", "cuda", "sail", "sm120"})
+VALID_SAIL_BACKENDS = VALID_WORKER_BACKENDS
 VALID_SAIL_SPARSE_ATTN_BACKENDS = frozenset(
     {"auto", "flash_mla", "triton_tp8", "triton_splitk", "hggc_tp8"}
 )

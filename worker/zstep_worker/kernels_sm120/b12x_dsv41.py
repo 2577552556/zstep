@@ -157,6 +157,12 @@ def _compute_b12x_source_fingerprint() -> str:
             digest.update(rel.encode("utf-8"))
             digest.update(p.read_bytes())
             matched += 1
+    prefill_mod = sys.modules.get("b12x.attention._shared.mla.prefill_mg")
+    prefill_file = getattr(prefill_mod, "__file__", None) if prefill_mod is not None else None
+    if prefill_file and Path(prefill_file).is_file():
+        digest.update(b"mla/prefill_mg.py")
+        digest.update(Path(prefill_file).read_bytes())
+        matched += 1
     return digest.hexdigest()[:10] if matched > 0 else "default"
 
 
@@ -279,6 +285,13 @@ def maybe_enable_b12x_for_dsv41() -> bool:
     if b12x_file:
         pkg_parent = str(Path(b12x_file).resolve().parent.parent)
         _prepend_pythonpath(pkg_parent)
+    from zstep_worker.kernels_sm120.mla_prefill_patch import (
+        maybe_install_b12x_mla_rope_prefetch,
+    )
+
+    maybe_install_b12x_mla_rope_prefetch(
+        enabled=cfg.enable_sm120_mla_rope_prefetch
+    )
     return True
 
 
