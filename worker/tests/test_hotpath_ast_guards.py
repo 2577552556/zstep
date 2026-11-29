@@ -330,7 +330,7 @@ def test_sm120_csrc_sources_have_balanced_delimiters_and_bound_entrypoints() -> 
         ("kernels_sm120/shm_allreduce.py", CSRC_DIR / "shm_allreduce.cpp", CSRC_DIR / "shm_allreduce_kernels.cu"),
         ("kernels_sm120/qwen35_ops.py", CSRC_DIR / "qwen35_ops.cpp", CSRC_DIR / "qwen35_ops_kernels.cu"),
         ("kernels_sm120/kv_rans_codec.py", CSRC_DIR / "kv_rans_codec.cpp", CSRC_DIR / "kv_rans_codec_kernels.cu"),
-        ("kernels_sail/ppu_collectives.py", sail_csrc_dir / "sail_ops.cpp", sail_csrc_dir / "sail_ops_kernels.cu"),
+        ("kernels_sail/ppu_collectives.py", sail_csrc_dir / "sail_ops.cpp", sail_csrc_dir / "kernels"),
     )
     decl_re = re.compile(r"\b(?:void|int64_t|std::uintptr_t|torch::Tensor)\s+([A-Za-z0-9_]+_cuda)\s*\(")
     for py_rel, cpp_path, cu_path in specs:
@@ -338,11 +338,23 @@ def test_sm120_csrc_sources_have_balanced_delimiters_and_bound_entrypoints() -> 
         cpp_name = cpp_path.name
         cu_name = cu_path.name
         assert cpp_path.is_file(), f"Missing {cpp_path}"
-        assert cu_path.is_file(), f"Missing {cu_path}"
         cpp_src = cpp_path.read_text(encoding="utf-8")
-        cu_src = cu_path.read_text(encoding="utf-8")
         _check_balanced_delimiters(cpp_src, cpp_name)
-        _check_balanced_delimiters(cu_src, cu_name)
+        if cu_path.is_dir():
+            cu_files = sorted(
+                p for p in cu_path.iterdir() if p.is_file() and p.suffix in {".cu", ".cuh"}
+            )
+            assert cu_files, f"No CUDA source files in {cu_path}"
+            parts: list[str] = []
+            for p in cu_files:
+                part = p.read_text(encoding="utf-8")
+                _check_balanced_delimiters(part, p.name)
+                parts.append(part)
+            cu_src = "\n".join(parts)
+        else:
+            assert cu_path.is_file(), f"Missing {cu_path}"
+            cu_src = cu_path.read_text(encoding="utf-8")
+            _check_balanced_delimiters(cu_src, cu_name)
 
         exported_fns = _extract_load_inline_functions(py_path)
         assert exported_fns, f"Empty exported function list in {py_rel}"

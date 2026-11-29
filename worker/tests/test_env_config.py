@@ -308,3 +308,28 @@ def test_sail_runtime_config_single_source_of_truth() -> None:
     assert policy_map["mhc_backend"] == "ZSTEP_SAIL_MHC_BACKEND"
     assert "policy_path" not in policy_map
     assert "observe_path" not in policy_map
+
+
+def test_sail_cuda_kernel_sources_assemble_cleanly() -> None:
+    from pathlib import Path
+
+    kernels_dir = (
+        Path(__file__).resolve().parents[1]
+        / "zstep_worker"
+        / "kernels_sail"
+        / "csrc"
+        / "kernels"
+    )
+    expected_files = (
+        "00_common.cuh",
+        "10_icn_collectives.cu",
+        "20_norm_mhc_rope.cu",
+        "30_moe_engram_attn.cu",
+        "40_gen4_ozaki_dspark.cu",
+        "50_launchers.cu",
+    )
+    combined = "\n".join((kernels_dir / f).read_text(encoding="utf-8") for f in expected_files)
+    assert "__global__ void icn_allreduce_bf16_kernel(" in combined
+    assert "__global__ void mxfp4_moe_gemv_gate_up_fast_kernel(" in combined
+    assert "__global__ void dspark_sail_verify_prep_kernel(" in combined
+    assert "void launch_icn_allreduce_bf16_cuda(" in combined
