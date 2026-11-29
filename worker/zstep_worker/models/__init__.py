@@ -18,11 +18,86 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Explicit real-weight model runners for zstep GPU workers."""
+"""Explicit real-weight model runners and orthogonal `(backend, model_type)` dispatch."""
 
 from __future__ import annotations
 
-__all__ = ["DeepSeekV41StepRunner", "Qwen35MoeStepRunner"]
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from zstep_worker.env_config import WorkerRuntimeConfig
+
+SUPPORTED_MODEL_BACKENDS: dict[tuple[str, str], str] = {
+    ("sm120", "deepseek_v41"): "DeepSeekV41StepRunner",
+    ("sm120", "qwen3_5_moe_text"): "Qwen35MoeStepRunner",
+    ("sm120", "qwen35_moe"): "Qwen35MoeStepRunner",
+    ("sail", "deepseek_v41"): "DeepSeekV41SailStepRunner",
+}
+
+__all__ = [
+    "DeepSeekV41SailStepRunner",
+    "DeepSeekV41StepRunner",
+    "Qwen35MoeStepRunner",
+    "SUPPORTED_MODEL_BACKENDS",
+    "instantiate_step_runner",
+    "resolve_step_runner_spec",
+]
+
+
+def resolve_step_runner_spec(
+    model_type: str,
+    runtime_config: WorkerRuntimeConfig,
+    *,
+    device_capability: tuple[int, int] | None = None,
+) -> tuple[str, str]:
+    """Resolve `(backend_kind, runner_class_name)` with explicit capability boundaries."""
+    use_sail = runtime_config.is_sail_backend(device_capability)
+    backend_kind = "sail" if use_sail else "sm120"
+    if backend_kind == "sail":
+        if model_type != "deepseek_v41":
+            raise RuntimeError(
+                f"SAIL backend does not support model_type={model_type!r} "
+                "(only 'deepseek_v41' is registered on T-Head PPU-ZW810E)"
+            )
+        return ("sail", "DeepSeekV41SailStepRunner")
+
+    if model_type == "deepseek_v41":
+        return ("sm120", "DeepSeekV41StepRunner")
+    return ("sm120", "Qwen35MoeStepRunner")
+
+
+def instantiate_step_runner(
+    *,
+    model_type: str,
+    model_dir: Path,
+    rank: int,
+    bridge: object,
+    dist_init_file: str,
+    allreduce_name: str,
+    allreduce_blocks: int,
+    allreduce_threads: int,
+    num_kv_pages: int,
+    runtime_config: WorkerRuntimeConfig,
+    device_capability: tuple[int, int] | None = None,
+) -> object:
+    backend_kind, cls_name = resolve_step_runner_spec(
+        model_type, runtime_config, device_capability=device_capability
+    )
+    runner_cls = __getattr__(cls_name)
+    common_kwargs = {
+        "model_dir": model_dir,
+        "rank": rank,
+        "bridge": bridge,
+        "dist_init_file": dist_init_file,
+        "allreduce_name": allreduce_name,
+        "allreduce_blocks": allreduce_blocks,
+        "allreduce_threads": allreduce_threads,
+        "num_kv_pages": num_kv_pages,
+    }
+    if backend_kind == "sail":
+        return runner_cls(**common_kwargs, runtime_config=runtime_config)
+    return runner_cls(**common_kwargs)
 
 
 def __getattr__(name: str):
@@ -30,6 +105,10 @@ def __getattr__(name: str):
         from zstep_worker.models.deepseek_v41 import DeepSeekV41StepRunner
 
         return DeepSeekV41StepRunner
+    if name == "DeepSeekV41SailStepRunner":
+        from zstep_worker.models.deepseek_v41_sail import DeepSeekV41SailStepRunner
+
+        return DeepSeekV41SailStepRunner
     if name == "Qwen35MoeStepRunner":
         from zstep_worker.models.qwen35_moe import Qwen35MoeStepRunner
 

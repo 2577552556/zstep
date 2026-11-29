@@ -333,3 +333,109 @@ def test_sail_cuda_kernel_sources_assemble_cleanly() -> None:
     assert "__global__ void mxfp4_moe_gemv_gate_up_fast_kernel(" in combined
     assert "__global__ void dspark_sail_verify_prep_kernel(" in combined
     assert "void launch_icn_allreduce_bf16_cuda(" in combined
+
+
+def test_sm120_runtime_config_nebula_export_and_runner_dispatch(tmp_path) -> None:
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    from zstep_worker.models import resolve_step_runner_spec
+    from zstep_worker.sm120_config import Sm120RuntimeConfig
+
+    repo_root = Path(__file__).resolve().parents[2]
+    script_path = repo_root / "scripts" / "export_nebula_bundle.py"
+    spec = importlib.util.spec_from_file_location("export_nebula_bundle", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sm120_json = tmp_path / "sm120_policy.json"
+    sm120_json.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mega_gate_min_tokens": 16,
+                "qwen_gdn_decode_mode": "cluster2",
+                "sm120_fp8_fmha_score_recycling": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = WorkerRuntimeConfig.from_env(
+        {
+            "ZSTEP_BACKEND": "cuda",
+            "ZSTEP_SM120_POLICY_PATH": str(sm120_json),
+            "ZSTEP_MEGA_GATE_MIN_TOKENS": "8",
+        }
+    )
+    assert cfg.backend == "cuda"
+    assert cfg.is_sail_backend((12, 0)) is False
+    assert cfg.sm120 == Sm120RuntimeConfig.from_env(
+        {
+            "ZSTEP_SM120_POLICY_PATH": str(sm120_json),
+            "ZSTEP_MEGA_GATE_MIN_TOKENS": "8",
+        }
+    )
+    assert cfg.sm120.mega_gate_min_tokens == 8
+    assert cfg.sm120.qwen_gdn_decode_mode == "cluster2"
+    assert cfg.sm120.fp8_fmha_score_recycling is True
+
+    written_sm120 = mod.export_bundle(
+        backend="sm120",
+        image="zstep:sm120-6000d",
+        model_uid="deepseek-v4.1-flash",
+        model_dir="/models/DeepSeek-V4.1-Flash",
+        output_dir=tmp_path / "sm120_bundle",
+        policy_path=sm120_json,
+    )
+    sm120_dep = json.loads(written_sm120["nebula_deployment"].read_text(encoding="utf-8"))
+    assert sm120_dep["env"]["ZSTEP_BACKEND"] == "sm120"
+    assert sm120_dep["env"]["ZSTEP_MEGA_GATE_MIN_TOKENS"] == "16"
+    assert sm120_dep["env"]["PRIMS_FMHA_ENABLE_CROSS_TILE_SCORE_RECYCLING"] == "1"
+
+    bad_sm120 = tmp_path / "bad_sm120.json"
+    bad_sm120.write_text(json.dumps({"not_an_sm120_key": 1}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown SM120 policy keys"):
+        mod.export_bundle(
+            backend="sm120",
+            image="zstep:bad",
+            model_uid="m",
+            model_dir="/model/m",
+            output_dir=tmp_path / "bad_sm120_out",
+            policy_path=bad_sm120,
+        )
+
+    lossy_sm120 = tmp_path / "lossy_sm120.json"
+    lossy_sm120.write_text(
+        json.dumps({"precision_track": "calibrated_lossy", "sm120_nvfp4_attention_enabled": True}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="calibrated_lossy"):
+        mod.export_bundle(
+            backend="sm120",
+            image="zstep:lossy",
+            model_uid="m",
+            model_dir="/model/m",
+            output_dir=tmp_path / "lossy_rejected",
+            policy_path=lossy_sm120,
+        )
+    mod.export_bundle(
+        backend="sm120",
+        image="zstep:lossy",
+        model_uid="m",
+        model_dir="/model/m",
+        output_dir=tmp_path / "lossy_allowed",
+        policy_path=lossy_sm120,
+        allow_calibrated_lossy=True,
+    )
+
+    assert resolve_step_runner_spec("deepseek_v41", cfg) == ("sm120", "DeepSeekV41StepRunner")
+    assert resolve_step_runner_spec("qwen35_moe", cfg) == ("sm120", "Qwen35MoeStepRunner")
+    sail_cfg = WorkerRuntimeConfig.from_env({"ZSTEP_BACKEND": "sail"})
+    assert resolve_step_runner_spec("deepseek_v41", sail_cfg) == (
+        "sail",
+        "DeepSeekV41SailStepRunner",
+    )
+    with pytest.raises(RuntimeError, match="SAIL backend does not support"):
+        resolve_step_runner_spec("qwen35_moe", sail_cfg)

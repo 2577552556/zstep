@@ -18,4 +18,107 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""sm_120 operator bindings (flashinfer[b12x] + Triton dsv41)."""
+"""NVIDIA Blackwell RTX (`sm_120`) kernel layer (`flashinfer[b12x]` + Triton + PCIe SHM)."""
+
+from __future__ import annotations
+
+import importlib
+
+SM120_OPERATOR_FAMILIES: tuple[str, ...] = (
+    "moe_experts",
+    "sparse_attn",
+    "mhc_mixes",
+    "gdn_recurrent",
+    "attn_qkv_o_proj",
+    "engram_compressor_indexer",
+    "allreduce",
+    "lm_head",
+)
+
+_SUBMODULES: frozenset[str] = frozenset(
+    {
+        "b12x_dsv41",
+        "candidate_mqa",
+        "kv_rans_codec",
+        "moe_router",
+        "norm_quant",
+        "qwen35_ops",
+        "shm_allreduce",
+        "sm_h2d",
+        "topk_canon",
+    }
+)
+
+__all__ = [
+    "SM120_OPERATOR_FAMILIES",
+    "b12x_dsv41",
+    "candidate_mqa",
+    "kv_rans_codec",
+    "moe_router",
+    "norm_quant",
+    "qwen35_ops",
+    "shm_allreduce",
+    "sm_h2d",
+    "topk_canon",
+    "watched_sm120_triton_kernels",
+]
+
+
+def watched_sm120_triton_kernels(
+    model_type: str | None,
+    *,
+    require_core: bool = False,
+) -> list[tuple[str, object]]:
+    """Collect SM120 Triton kernels monitored by `RuntimeLoop` zero-recompilation gate."""
+    watched: list[tuple[str, object]] = []
+    try:
+        from zstep_worker.kernels_sm120.moe_router import dsv41_sqrt_softplus_topk_kernel
+        from zstep_worker.kernels_sm120.norm_quant import (
+            rmsnorm_quantize_mxfp8_group32_kernel,
+        )
+
+        watched.extend(
+            [
+                ("norm_mxfp8", rmsnorm_quantize_mxfp8_group32_kernel),
+                ("router_dsv41", dsv41_sqrt_softplus_topk_kernel),
+            ]
+        )
+    except ModuleNotFoundError:
+        if require_core:
+            raise
+
+    if model_type and model_type != "deepseek_v41":
+        from zstep_worker.kernels_sm120 import qwen35_ops
+
+        watched.extend(
+            [
+                ("zc_rmsnorm", qwen35_ops._zero_centered_rmsnorm_kernel),
+                ("fused_add_zc_rmsnorm", qwen35_ops._fused_add_zero_centered_rmsnorm_kernel),
+                ("attn_prologue", qwen35_ops._qwen35_attn_prologue_kernel),
+                ("gqa_decode_splitk", qwen35_ops._paged_gqa_decode_splitk_kernel),
+                ("gqa_decode_reduce", qwen35_ops._paged_gqa_decode_reduce_gated_kernel),
+                ("gqa_prefill", qwen35_ops._paged_gqa_prefill_varlen_gated_kernel),
+                ("conv1d_decode", qwen35_ops._causal_conv1d_decode_kernel),
+                ("conv1d_prefill", qwen35_ops._causal_conv1d_prefill_varlen_kernel),
+                ("gdn_decode", qwen35_ops._gated_delta_decode_kernel),
+                ("gdn_prefill", qwen35_ops._gated_delta_prefill_varlen_kernel),
+                ("rmsnorm_gated", qwen35_ops._rmsnorm_gated_silu_kernel),
+                (
+                    "moe_router_shared",
+                    qwen35_ops._router_softmax256_topk8_and_shared_act_kernel,
+                ),
+                ("moe_gate_up", qwen35_ops._fused_moe_gate_up_silu_kernel),
+                ("moe_down", qwen35_ops._fused_moe_down_kernel),
+                ("moe_combine", qwen35_ops._moe_combine_top8_and_shared_kernel),
+                ("moe_gate_up_gemv", qwen35_ops._moe_gate_up_silu_gemv_kernel),
+                ("moe_down_combine_gemv", qwen35_ops._moe_down_combine_gemv_kernel),
+                ("skinny_linear", qwen35_ops._skinny_linear_kernel),
+            ]
+        )
+    return watched
+
+
+def __getattr__(name: str):
+    if name in _SUBMODULES:
+        return importlib.import_module(f"{__name__}.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
