@@ -1655,17 +1655,22 @@ class DeepSeekV41SailStepRunner:
         return dst
 
     def _dequant_fp8_block32_gpu(
-        self, w_fp8_cpu: torch.Tensor, s_e8_cpu: torch.Tensor
+        self, w_fp8_cpu: torch.Tensor, s_e8_cpu: torch.Tensor | None
     ) -> torch.Tensor:
+        if s_e8_cpu is None:
+            return self._pinned_to_gpu(w_fp8_cpu, dtype=torch.bfloat16)
         out_f, in_f = w_fp8_cpu.shape
         w_u8_gpu = self._pinned_to_gpu(w_fp8_cpu.contiguous().view(torch.uint8))
         w_gpu = w_u8_gpu.view(w_fp8_cpu.dtype).float()
         s_u8_gpu = self._pinned_to_gpu(s_e8_cpu.contiguous().view(torch.uint8))
         s_gpu = s_u8_gpu.view(s_e8_cpu.dtype).float()
-        deq = (
-            w_gpu.view(out_f // 32, 32, in_f // 32, 32)
-            * s_gpu.unsqueeze(1).unsqueeze(3)
-        ).reshape(out_f, in_f)
+        if s_gpu.ndim == 2 and s_gpu.shape == (out_f, 1):
+            deq = w_gpu * s_gpu
+        else:
+            deq = (
+                w_gpu.view(out_f // 32, 32, in_f // 32, 32)
+                * s_gpu.unsqueeze(1).unsqueeze(3)
+            ).reshape(out_f, in_f)
         return deq.to(torch.bfloat16).contiguous()
 
     def _load_all_weights(self) -> None:
@@ -1743,14 +1748,14 @@ class DeepSeekV41SailStepRunner:
             _add_task(f"{prefix}.attn.wq_a.scale", ("full",))
             _add_task(f"{prefix}.attn.q_norm.weight", ("full",))
             _add_task(f"{prefix}.attn.wq_b.weight", ("row_slice", r * 4096, (r + 1) * 4096))
-            _add_task(f"{prefix}.attn.wq_b.scale", ("row_slice", r * 128, (r + 1) * 128))
+            _add_task(f"{prefix}.attn.wq_b.scale", ("scale_row_slice", r * 4096, (r + 1) * 4096))
             _add_task(f"{prefix}.attn.wkv.weight", ("full",))
             _add_task(f"{prefix}.attn.wkv.scale", ("full",))
             _add_task(f"{prefix}.attn.kv_norm.weight", ("full",))
             _add_task(f"{prefix}.attn.wo_a.weight", ("row_slice", r * 1024, (r + 1) * 1024))
-            _add_task(f"{prefix}.attn.wo_a.scale", ("row_slice", r * 32, (r + 1) * 32))
+            _add_task(f"{prefix}.attn.wo_a.scale", ("scale_row_slice", r * 1024, (r + 1) * 1024))
             _add_task(f"{prefix}.attn.wo_b.weight", ("col_slice", r * 1024, (r + 1) * 1024))
-            _add_task(f"{prefix}.attn.wo_b.scale", ("col_slice", r * 32, (r + 1) * 32))
+            _add_task(f"{prefix}.attn.wo_b.scale", ("scale_col_slice", r * 1024, (r + 1) * 1024))
 
             if is_backbone and lid in kv_src_map:
                 _add_task(f"{prefix}.attn.compressor.norm.weight", ("full",))
@@ -1760,7 +1765,7 @@ class DeepSeekV41SailStepRunner:
 
             if is_backbone and lid in self.index_source_layers:
                 _add_task(f"{prefix}.attn.indexer.wq_b.weight", ("row_slice", r * 512, (r + 1) * 512))
-                _add_task(f"{prefix}.attn.indexer.wq_b.scale", ("row_slice", r * 16, (r + 1) * 16))
+                _add_task(f"{prefix}.attn.indexer.wq_b.scale", ("scale_row_slice", r * 512, (r + 1) * 512))
                 _add_task(f"{prefix}.attn.indexer.weights_proj.weight", ("row_slice", r * 4, (r + 1) * 4))
                 if lid in kv_src_map:
                     _add_task(f"{prefix}.attn.indexer.wk.weight", ("full",))
@@ -1777,7 +1782,8 @@ class DeepSeekV41SailStepRunner:
                 _add_task(f"{prefix}.engram.q_weight", ("full",))
                 _add_task(f"{prefix}.engram.k_weight", ("full",))
                 _add_task(f"{prefix}.engram.wkv.weight", ("full",))
-                _add_task(f"{prefix}.engram.wkv.scale", ("full",))
+                if f"{prefix}.engram.wkv.scale" in weight_map:
+                    _add_task(f"{prefix}.engram.wkv.scale", ("full",))
 
             _add_task(f"{prefix}.ffn.gate.weight", ("full",))
             _add_task(f"{prefix}.ffn.gate.bias", ("full",))
@@ -1785,12 +1791,12 @@ class DeepSeekV41SailStepRunner:
                 _add_task(f"{prefix}.ffn.shared_experts.{sw}.weight", ("row_slice", r * ipr, (r + 1) * ipr))
                 _add_task(
                     f"{prefix}.ffn.shared_experts.{sw}.scale",
-                    ("row_slice", r * (ipr // 32), (r + 1) * (ipr // 32)),
+                    ("scale_row_slice", r * ipr, (r + 1) * ipr),
                 )
             _add_task(f"{prefix}.ffn.shared_experts.w2.weight", ("col_slice", r * ipr, (r + 1) * ipr))
             _add_task(
                 f"{prefix}.ffn.shared_experts.w2.scale",
-                ("col_slice", r * (ipr // 32), (r + 1) * (ipr // 32)),
+                ("scale_col_slice", r * ipr, (r + 1) * ipr),
             )
 
             for e_id in range(n_exp):
@@ -1828,6 +1834,22 @@ class DeepSeekV41SailStepRunner:
                         out_items.append((key, spec, sl[spec[1] : spec[2]].contiguous()))
                     elif kind == "col_slice":
                         out_items.append((key, spec, sl[:, spec[1] : spec[2]].contiguous()))
+                    elif kind == "scale_row_slice":
+                        s_shape = sl.get_shape()
+                        if len(s_shape) == 2 and s_shape[1] == 1:
+                            out_items.append((key, spec, sl[spec[1] : spec[2]].contiguous()))
+                        else:
+                            out_items.append(
+                                (key, spec, sl[spec[1] // 32 : spec[2] // 32].contiguous())
+                            )
+                    elif kind == "scale_col_slice":
+                        s_shape = sl.get_shape()
+                        if len(s_shape) == 2 and s_shape[1] == 1:
+                            out_items.append((key, spec, sl[:].contiguous()))
+                        else:
+                            out_items.append(
+                                (key, spec, sl[:, spec[1] // 32 : spec[2] // 32].contiguous())
+                            )
                     elif kind == "engram_slice":
                         _, lo_e, hi_e, _part_rows, _cols = spec
                         chunk_u8 = (
@@ -1862,7 +1884,13 @@ class DeepSeekV41SailStepRunner:
                 for shard_out in pool.map(_process_shard_cpu, batch_shards):
                     for key, spec, cpu_t in shard_out:
                         kind = spec[0]
-                        if kind in ("full", "row_slice", "col_slice"):
+                        if kind in (
+                            "full",
+                            "row_slice",
+                            "col_slice",
+                            "scale_row_slice",
+                            "scale_col_slice",
+                        ):
                             assert cpu_t is not None
                             loaded_cpu[key] = cpu_t
                         elif kind == "engram_slice":
@@ -2005,7 +2033,7 @@ class DeepSeekV41SailStepRunner:
                 )
                 ewkv = self._dequant_fp8_block32_gpu(
                     loaded_cpu.pop(f"{prefix}.engram.wkv.weight"),
-                    loaded_cpu.pop(f"{prefix}.engram.wkv.scale"),
+                    loaded_cpu.pop(f"{prefix}.engram.wkv.scale", None),
                 )
                 eng_w = _EngramWeights(
                     layer_hash_idx=eh_idx,
