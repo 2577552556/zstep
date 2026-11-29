@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Sync local zstep tree to a configurable Linux host and run full Rust + Python CI gates
-# without pulling from GitHub on the remote host.
+# Run full zstep Rust + Python CI gates on Linux ONLY (never on GitHub Actions or macOS).
+#
+# Execution modes:
+#   - Direct on-Linux mode: When invoked directly on a Linux machine with `--local` (or with no
+#     remote host configured), runs CI in-place inside the local checkout.
+#   - Remote dispatch mode: When `--host` / `ZSTEP_CI_HOST` is configured (e.g. from macOS to an
+#     intranet Linux machine), syncs via rsync+ssh and runs CI on the target Linux host.
 #
 # Configuration precedence (highest to lowest):
-#   1. CLI flags: --host <user@host> --port <port> --dir <remote_dir> --ssh-opts <opts>
+#   1. CLI flags: --local | --host <user@host> --port <port> --dir <remote_dir> --ssh-opts <opts>
 #   2. Environment variables: ZSTEP_CI_HOST, ZSTEP_CI_PORT, ZSTEP_CI_DIR, ZSTEP_CI_SSH_OPTS
 #   3. Repo-local config: <repo>/.ci_linux.env (gitignored)
 #   4. User config: ~/.config/zstep/ci_linux.env
@@ -28,13 +33,15 @@ REMOTE_HOST="${ENV_HOST:-${ZSTEP_CI_HOST-}}"
 REMOTE_PORT="${ENV_PORT:-${ZSTEP_CI_PORT:-22}}"
 REMOTE_DIR="${ENV_DIR:-${ZSTEP_CI_DIR:-zstep-ci}}"
 SSH_OPTS="${ENV_SSH_OPTS:-${ZSTEP_CI_SSH_OPTS:--o BatchMode=yes}}"
+FORCE_LOCAL=0
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/ci_linux.sh [options]
 
 Options:
-  --host <user@host>   Remote Linux SSH target (or set ZSTEP_CI_HOST)
+  --local              Run CI directly on the current machine (requires Linux; refused on macOS)
+  --host <user@host>   Intranet Linux SSH target (or set ZSTEP_CI_HOST)
   --port <port>        SSH port (default: 22, or ZSTEP_CI_PORT)
   --dir <remote_dir>   Remote workspace directory (default: zstep-ci, or ZSTEP_CI_DIR)
   --ssh-opts <opts>    Extra ssh options (default: "-o BatchMode=yes", or ZSTEP_CI_SSH_OPTS)
@@ -48,6 +55,10 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --local)
+      FORCE_LOCAL=1
+      shift
+      ;;
     --host)
       REMOTE_HOST="${2:?--host requires a value}"
       shift 2
@@ -76,21 +87,64 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ -z "$REMOTE_HOST" ]; then
-  echo "Error: ZSTEP_CI_HOST is not configured." >&2
-  echo "Pass --host <user@host>, export ZSTEP_CI_HOST, or create ~/.config/zstep/ci_linux.env" >&2
-  exit 2
+run_ci_steps() {
+  local work_dir="$1"
+  export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+  cd "$work_dir"
+
+  echo "--- cargo fmt --all --check"
+  cargo fmt --all --check
+
+  echo "--- cargo clippy --workspace --all-targets -- -D warnings"
+  cargo clippy --workspace --all-targets -- -D warnings
+
+  echo "--- cargo test --workspace"
+  cargo test --workspace
+
+  if [ ! -x .venv/bin/python ]; then
+    echo "--- creating Python 3.12 .venv with uv"
+    uv venv --python 3.12 .venv
+  fi
+  echo "--- syncing worker[test] into .venv"
+  uv pip install --python .venv/bin/python -e "./worker[test]"
+
+  echo "--- ruff check worker/"
+  .venv/bin/ruff check worker/
+
+  echo "--- pytest CPU/SHM/AST suites"
+  .venv/bin/pytest -q \
+    worker/tests \
+    --ignore=worker/tests/phase0 \
+    --ignore=worker/tests/phase2 \
+    --ignore=worker/tests/phase3 \
+    --ignore=worker/tests/test_cuda_driver_and_runahead.py \
+    --ignore=worker/tests/test_dram_kv_tier.py \
+    --ignore=worker/tests/test_topk_canon.py
+}
+
+HOST_OS="$(uname -s)"
+
+if [ "$FORCE_LOCAL" -eq 1 ] || [ -z "$REMOTE_HOST" ]; then
+  if [ "$HOST_OS" != "Linux" ]; then
+    echo "Error: Refusing to run zstep CI locally on $HOST_OS (macOS does not run CI)." >&2
+    echo "Run ./scripts/ci_linux.sh directly on your intranet Linux machine, or configure ZSTEP_CI_HOST." >&2
+    exit 2
+  fi
+  echo "==> Running zstep CI directly on Linux host ($(hostname))"
+  run_ci_steps "$ROOT_DIR"
+  exit 0
 fi
 
 echo "==> Syncing $ROOT_DIR -> $REMOTE_HOST:$REMOTE_DIR (port $REMOTE_PORT)"
 rsync -az --delete \
-  --exclude '.git/' \
-  --exclude 'target/' \
-  --exclude '.venv/' \
+  --exclude '/.git/' \
+  --exclude '/target/' \
+  --exclude '/.venv/' \
   --exclude '.pytest_cache/' \
+  --exclude '.ruff_cache/' \
   --exclude '__pycache__/' \
-  --exclude 'docs/assets/' \
-  --exclude '.ci_linux.env' \
+  --exclude '/docs/assets/' \
+  --exclude '/.ci_linux.env' \
   -e "ssh -p $REMOTE_PORT $SSH_OPTS" \
   "$ROOT_DIR/" "$REMOTE_HOST:$REMOTE_DIR/"
 
@@ -98,6 +152,10 @@ echo "==> Running Linux Rust + Python CI on $REMOTE_HOST"
 # shellcheck disable=SC2086
 ssh -p "$REMOTE_PORT" $SSH_OPTS "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" <<'EOF'
 set -euo pipefail
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "Error: Target CI host must be Linux, got $(uname -s)" >&2
+  exit 2
+fi
 REMOTE_DIR="${1/#\~/$HOME}"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 cd "$REMOTE_DIR"
@@ -123,13 +181,11 @@ echo "--- ruff check worker/"
 
 echo "--- pytest CPU/SHM/AST suites"
 .venv/bin/pytest -q \
-  worker/tests/test_shm_layout_parity.py \
-  worker/tests/test_p2p_probe.py \
-  worker/tests/test_spec_decode.py \
-  worker/tests/test_b12x_dsv41_lifecycle.py \
-  worker/tests/test_coordinator_e2e.py \
-  worker/tests/test_env_config.py \
-  worker/tests/test_hotpath_ast_guards.py \
-  worker/tests/test_sampler.py \
-  worker/tests/test_swa_page_pool.py
+  worker/tests \
+  --ignore=worker/tests/phase0 \
+  --ignore=worker/tests/phase2 \
+  --ignore=worker/tests/phase3 \
+  --ignore=worker/tests/test_cuda_driver_and_runahead.py \
+  --ignore=worker/tests/test_dram_kv_tier.py \
+  --ignore=worker/tests/test_topk_canon.py
 EOF
