@@ -41,6 +41,12 @@ from zstep_worker.kernels_sail.ppu_collectives import (
     PpuIcnCollectives,
     get_sail_ops_extension,
 )
+from zstep_worker.models._fp8_scale_utils import (
+    dequant_fp8_float_tensors as _dequant_fp8_float_tensors,
+    slice_fp8_scale_safetensor as _slice_fp8_scale_safetensor,
+    validate_fp8_scale_shape as _validate_fp8_scale_shape,
+    validate_unquantized_weight_dtype as _validate_unquantized_weight_dtype,
+)
 from zstep_worker.sampler import SlotPenaltyState, sample_tp8_logits
 from zstep_worker.shm_bridge import (
     DECODE_GRAPH_BUCKETS,
@@ -465,6 +471,7 @@ class _EngramWeights:
     embed_scale_u8: torch.Tensor  # [part_rows, 8] uint8 (UE8M0 bytes)
     qk_prod_f32: torch.Tensor  # [4, 5120] FP32 (`q_weight.float() * k_weight.float()`)
     wkv_bf16: torch.Tensor  # [25600, 6144] BF16
+    wkv_is_fp8: bool = True
 
 
 @dataclass
@@ -1655,18 +1662,36 @@ class DeepSeekV41SailStepRunner:
         return dst
 
     def _dequant_fp8_block32_gpu(
-        self, w_fp8_cpu: torch.Tensor, s_e8_cpu: torch.Tensor
+        self,
+        w_fp8_cpu: torch.Tensor,
+        s_e8_cpu: torch.Tensor | None,
+        *,
+        name: str = "",
     ) -> torch.Tensor:
+        label = name or "<unnamed>"
+        if w_fp8_cpu.ndim != 2:
+            raise ValueError(
+                f"Expected 2D weight tensor for {label!r}, got shape {tuple(w_fp8_cpu.shape)}"
+            )
+        if s_e8_cpu is None:
+            _validate_unquantized_weight_dtype(w_fp8_cpu.dtype, name=label)
+            return self._pinned_to_gpu(w_fp8_cpu, dtype=torch.bfloat16)
         out_f, in_f = w_fp8_cpu.shape
+        _validate_fp8_scale_shape(
+            (out_f, in_f), tuple(int(d) for d in s_e8_cpu.shape), name=label
+        )
         w_u8_gpu = self._pinned_to_gpu(w_fp8_cpu.contiguous().view(torch.uint8))
         w_gpu = w_u8_gpu.view(w_fp8_cpu.dtype).float()
         s_u8_gpu = self._pinned_to_gpu(s_e8_cpu.contiguous().view(torch.uint8))
         s_gpu = s_u8_gpu.view(s_e8_cpu.dtype).float()
-        deq = (
-            w_gpu.view(out_f // 32, 32, in_f // 32, 32)
-            * s_gpu.unsqueeze(1).unsqueeze(3)
-        ).reshape(out_f, in_f)
-        return deq.to(torch.bfloat16).contiguous()
+        return _dequant_fp8_float_tensors(
+            w_gpu,
+            s_gpu,
+            out_f=out_f,
+            in_f=in_f,
+            output_dtype=torch.bfloat16,
+            name=label,
+        )
 
     def _load_all_weights(self) -> None:
         from safetensors import safe_open
@@ -1715,6 +1740,15 @@ class DeepSeekV41SailStepRunner:
             sh = weight_map[key]
             tasks_by_shard.setdefault(sh, []).append((key, spec))
 
+        def _add_optional_task(key: str, spec: Any) -> None:
+            if key in weight_map:
+                _add_task(key, spec)
+
+        full_q_dim = self.num_heads * self.head_dim
+        full_o_lora_dim = self.world_size * 1024
+        local_attn_flat_dim = self.local_heads * self.head_dim
+        full_idx_q_dim = self.index_n_heads * self.index_head_dim
+
         _add_task("embed.weight", ("full",))
         _add_task("norm.weight", ("full",))
         _add_task("head.weight", ("row_slice", r * vpr, (r + 1) * vpr))
@@ -1740,17 +1774,38 @@ class DeepSeekV41SailStepRunner:
 
             _add_task(f"{prefix}.attn.attn_sink", ("row_slice", r * 8, (r + 1) * 8))
             _add_task(f"{prefix}.attn.wq_a.weight", ("full",))
-            _add_task(f"{prefix}.attn.wq_a.scale", ("full",))
+            _add_optional_task(f"{prefix}.attn.wq_a.scale", ("full",))
             _add_task(f"{prefix}.attn.q_norm.weight", ("full",))
             _add_task(f"{prefix}.attn.wq_b.weight", ("row_slice", r * 4096, (r + 1) * 4096))
-            _add_task(f"{prefix}.attn.wq_b.scale", ("row_slice", r * 128, (r + 1) * 128))
+            _add_optional_task(
+                f"{prefix}.attn.wq_b.scale",
+                ("scale_row_slice", r * 4096, (r + 1) * 4096, full_q_dim, self.q_lora_rank),
+            )
             _add_task(f"{prefix}.attn.wkv.weight", ("full",))
-            _add_task(f"{prefix}.attn.wkv.scale", ("full",))
+            _add_optional_task(f"{prefix}.attn.wkv.scale", ("full",))
             _add_task(f"{prefix}.attn.kv_norm.weight", ("full",))
             _add_task(f"{prefix}.attn.wo_a.weight", ("row_slice", r * 1024, (r + 1) * 1024))
-            _add_task(f"{prefix}.attn.wo_a.scale", ("row_slice", r * 32, (r + 1) * 32))
+            _add_optional_task(
+                f"{prefix}.attn.wo_a.scale",
+                (
+                    "scale_row_slice",
+                    r * 1024,
+                    (r + 1) * 1024,
+                    full_o_lora_dim,
+                    local_attn_flat_dim,
+                ),
+            )
             _add_task(f"{prefix}.attn.wo_b.weight", ("col_slice", r * 1024, (r + 1) * 1024))
-            _add_task(f"{prefix}.attn.wo_b.scale", ("col_slice", r * 32, (r + 1) * 32))
+            _add_optional_task(
+                f"{prefix}.attn.wo_b.scale",
+                (
+                    "scale_col_slice",
+                    r * 1024,
+                    (r + 1) * 1024,
+                    self.hidden_size,
+                    full_o_lora_dim,
+                ),
+            )
 
             if is_backbone and lid in kv_src_map:
                 _add_task(f"{prefix}.attn.compressor.norm.weight", ("full",))
@@ -1760,7 +1815,10 @@ class DeepSeekV41SailStepRunner:
 
             if is_backbone and lid in self.index_source_layers:
                 _add_task(f"{prefix}.attn.indexer.wq_b.weight", ("row_slice", r * 512, (r + 1) * 512))
-                _add_task(f"{prefix}.attn.indexer.wq_b.scale", ("row_slice", r * 16, (r + 1) * 16))
+                _add_optional_task(
+                    f"{prefix}.attn.indexer.wq_b.scale",
+                    ("scale_row_slice", r * 512, (r + 1) * 512, full_idx_q_dim, self.q_lora_rank),
+                )
                 _add_task(f"{prefix}.attn.indexer.weights_proj.weight", ("row_slice", r * 4, (r + 1) * 4))
                 if lid in kv_src_map:
                     _add_task(f"{prefix}.attn.indexer.wk.weight", ("full",))
@@ -1777,20 +1835,32 @@ class DeepSeekV41SailStepRunner:
                 _add_task(f"{prefix}.engram.q_weight", ("full",))
                 _add_task(f"{prefix}.engram.k_weight", ("full",))
                 _add_task(f"{prefix}.engram.wkv.weight", ("full",))
-                _add_task(f"{prefix}.engram.wkv.scale", ("full",))
+                _add_optional_task(f"{prefix}.engram.wkv.scale", ("full",))
 
             _add_task(f"{prefix}.ffn.gate.weight", ("full",))
             _add_task(f"{prefix}.ffn.gate.bias", ("full",))
             for sw in ("w1", "w3"):
                 _add_task(f"{prefix}.ffn.shared_experts.{sw}.weight", ("row_slice", r * ipr, (r + 1) * ipr))
-                _add_task(
+                _add_optional_task(
                     f"{prefix}.ffn.shared_experts.{sw}.scale",
-                    ("row_slice", r * (ipr // 32), (r + 1) * (ipr // 32)),
+                    (
+                        "scale_row_slice",
+                        r * ipr,
+                        (r + 1) * ipr,
+                        self.moe_inter_size,
+                        self.hidden_size,
+                    ),
                 )
             _add_task(f"{prefix}.ffn.shared_experts.w2.weight", ("col_slice", r * ipr, (r + 1) * ipr))
-            _add_task(
+            _add_optional_task(
                 f"{prefix}.ffn.shared_experts.w2.scale",
-                ("col_slice", r * (ipr // 32), (r + 1) * (ipr // 32)),
+                (
+                    "scale_col_slice",
+                    r * ipr,
+                    (r + 1) * ipr,
+                    self.hidden_size,
+                    self.moe_inter_size,
+                ),
             )
 
             for e_id in range(n_exp):
@@ -1803,7 +1873,7 @@ class DeepSeekV41SailStepRunner:
 
         if self.dspark_enabled:
             _add_task("mtp.0.main_proj.weight", ("full",))
-            _add_task("mtp.0.main_proj.scale", ("full",))
+            _add_optional_task("mtp.0.main_proj.scale", ("full",))
             _add_task("mtp.0.main_norm.weight", ("full",))
             last_m = f"mtp.{self.num_mtp_layers - 1}"
             _add_task(f"{last_m}.norm.weight", ("full",))
@@ -1828,6 +1898,23 @@ class DeepSeekV41SailStepRunner:
                         out_items.append((key, spec, sl[spec[1] : spec[2]].contiguous()))
                     elif kind == "col_slice":
                         out_items.append((key, spec, sl[:, spec[1] : spec[2]].contiguous()))
+                    elif kind in ("scale_row_slice", "scale_col_slice"):
+                        _, lo_s, hi_s, full_out_s, full_in_s = spec
+                        out_items.append(
+                            (
+                                key,
+                                spec,
+                                _slice_fp8_scale_safetensor(
+                                    sl,
+                                    key=key,
+                                    kind=kind,
+                                    lo=lo_s,
+                                    hi=hi_s,
+                                    full_out_features=full_out_s,
+                                    full_in_features=full_in_s,
+                                ),
+                            )
+                        )
                     elif kind == "engram_slice":
                         _, lo_e, hi_e, _part_rows, _cols = spec
                         chunk_u8 = (
@@ -1862,7 +1949,13 @@ class DeepSeekV41SailStepRunner:
                 for shard_out in pool.map(_process_shard_cpu, batch_shards):
                     for key, spec, cpu_t in shard_out:
                         kind = spec[0]
-                        if kind in ("full", "row_slice", "col_slice"):
+                        if kind in (
+                            "full",
+                            "row_slice",
+                            "col_slice",
+                            "scale_row_slice",
+                            "scale_col_slice",
+                        ):
                             assert cpu_t is not None
                             loaded_cpu[key] = cpu_t
                         elif kind == "engram_slice":
@@ -1958,7 +2051,8 @@ class DeepSeekV41SailStepRunner:
                 owns_k = lid in kv_src_map
                 iwq = self._dequant_fp8_block32_gpu(
                     loaded_cpu.pop(f"{prefix}.attn.indexer.wq_b.weight"),
-                    loaded_cpu.pop(f"{prefix}.attn.indexer.wq_b.scale"),
+                    loaded_cpu.pop(f"{prefix}.attn.indexer.wq_b.scale", None),
+                    name=f"{prefix}.attn.indexer.wq_b.weight",
                 )
                 iwp = self._pinned_to_gpu(
                     loaded_cpu.pop(f"{prefix}.attn.indexer.weights_proj.weight"),
@@ -2003,9 +2097,11 @@ class DeepSeekV41SailStepRunner:
                 kw = self._pinned_to_gpu(
                     loaded_cpu.pop(f"{prefix}.engram.k_weight"), dtype=torch.float32
                 )
+                ewkv_scale_cpu = loaded_cpu.pop(f"{prefix}.engram.wkv.scale", None)
                 ewkv = self._dequant_fp8_block32_gpu(
                     loaded_cpu.pop(f"{prefix}.engram.wkv.weight"),
-                    loaded_cpu.pop(f"{prefix}.engram.wkv.scale"),
+                    ewkv_scale_cpu,
+                    name=f"{prefix}.engram.wkv.weight",
                 )
                 eng_w = _EngramWeights(
                     layer_hash_idx=eh_idx,
@@ -2015,20 +2111,24 @@ class DeepSeekV41SailStepRunner:
                     embed_scale_u8=loaded_cpu.pop(f"{prefix}.engram.embed.scale"),
                     qk_prod_f32=(qw * kw).contiguous(),
                     wkv_bf16=ewkv,
+                    wkv_is_fp8=(ewkv_scale_cpu is not None),
                 )
 
             sh_w1 = self._dequant_fp8_block32_gpu(
                 loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w1.weight"),
-                loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w1.scale"),
+                loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w1.scale", None),
+                name=f"{prefix}.ffn.shared_experts.w1.weight",
             )
             sh_w3 = self._dequant_fp8_block32_gpu(
                 loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w3.weight"),
-                loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w3.scale"),
+                loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w3.scale", None),
+                name=f"{prefix}.ffn.shared_experts.w3.weight",
             )
             sh_w13 = torch.cat([sh_w1, sh_w3], dim=0).contiguous()
             sh_w2 = self._dequant_fp8_block32_gpu(
                 loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w2.weight"),
-                loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w2.scale"),
+                loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w2.scale", None),
+                name=f"{prefix}.ffn.shared_experts.w2.weight",
             )
 
             hc_attn_f32 = self._pinned_to_gpu(
@@ -2044,18 +2144,21 @@ class DeepSeekV41SailStepRunner:
 
             wq_a_tmp = self._dequant_fp8_block32_gpu(
                 loaded_cpu.pop(f"{prefix}.attn.wq_a.weight"),
-                loaded_cpu.pop(f"{prefix}.attn.wq_a.scale"),
+                loaded_cpu.pop(f"{prefix}.attn.wq_a.scale", None),
+                name=f"{prefix}.attn.wq_a.weight",
             )
             wkv_tmp = self._dequant_fp8_block32_gpu(
                 loaded_cpu.pop(f"{prefix}.attn.wkv.weight"),
-                loaded_cpu.pop(f"{prefix}.attn.wkv.scale"),
+                loaded_cpu.pop(f"{prefix}.attn.wkv.scale", None),
+                name=f"{prefix}.attn.wkv.weight",
             )
             wqkv_a_cat = torch.cat([wq_a_tmp, wkv_tmp], dim=0).contiguous()
             del wq_a_tmp, wkv_tmp
 
             wq_b_tmp = self._dequant_fp8_block32_gpu(
                 loaded_cpu.pop(f"{prefix}.attn.wq_b.weight"),
-                loaded_cpu.pop(f"{prefix}.attn.wq_b.scale"),
+                loaded_cpu.pop(f"{prefix}.attn.wq_b.scale", None),
+                name=f"{prefix}.attn.wq_b.weight",
             )
             if idx_w is not None:
                 wq_b_cat = torch.cat([wq_b_tmp, idx_w.wq_b_bf16], dim=0).contiguous()
@@ -2110,11 +2213,13 @@ class DeepSeekV41SailStepRunner:
                 ),
                 wo_a_bf16=self._dequant_fp8_block32_gpu(
                     loaded_cpu.pop(f"{prefix}.attn.wo_a.weight"),
-                    loaded_cpu.pop(f"{prefix}.attn.wo_a.scale"),
+                    loaded_cpu.pop(f"{prefix}.attn.wo_a.scale", None),
+                    name=f"{prefix}.attn.wo_a.weight",
                 ),
                 wo_b_bf16=self._dequant_fp8_block32_gpu(
                     loaded_cpu.pop(f"{prefix}.attn.wo_b.weight"),
-                    loaded_cpu.pop(f"{prefix}.attn.wo_b.scale"),
+                    loaded_cpu.pop(f"{prefix}.attn.wo_b.scale", None),
+                    name=f"{prefix}.attn.wo_b.weight",
                 ),
                 compressor=comp_w,
                 indexer=idx_w,
@@ -2140,6 +2245,7 @@ class DeepSeekV41SailStepRunner:
             for lid in range(self.num_layers)
         ]
         self.mtp_layers: list[_LayerWeights] = []
+        self.dspark_main_proj_is_fp8: bool = True
         if self.dspark_enabled:
             for stg in range(self.num_mtp_layers):
                 self.mtp_layers.append(
@@ -2150,9 +2256,12 @@ class DeepSeekV41SailStepRunner:
                         self.dspark_top_k,
                     )
                 )
+            mp_scale_cpu = loaded_cpu.pop("mtp.0.main_proj.scale", None)
+            self.dspark_main_proj_is_fp8 = mp_scale_cpu is not None
             self.dspark_main_proj_bf16 = self._dequant_fp8_block32_gpu(
                 loaded_cpu.pop("mtp.0.main_proj.weight"),
-                loaded_cpu.pop("mtp.0.main_proj.scale"),
+                mp_scale_cpu,
+                name="mtp.0.main_proj.weight",
             )
             self.dspark_main_norm_weight = self._pinned_to_gpu(
                 loaded_cpu.pop("mtp.0.main_norm.weight"), dtype=torch.bfloat16
@@ -2633,7 +2742,8 @@ class DeepSeekV41SailStepRunner:
         self.observer.end(ev_ar)
 
         ev_e2 = self.observer.begin("engram_compressor_indexer")
-        sail_ops.inplace_act_quant_ue8m0(red_emb)
+        if eng.wkv_is_fp8:
+            sail_ops.inplace_act_quant_ue8m0(red_emb)
         kv_proj = self.engram_kv_buf[:rows]
         torch.matmul(red_emb, eng.wkv_bf16.t(), out=kv_proj)
         if self.engram_indexer_backend in ("fused_hggc", "fused_hggc_ozaki"):
@@ -3423,7 +3533,8 @@ class DeepSeekV41SailStepRunner:
         main_x_out: torch.Tensor | None = None
         if self.dspark_enabled:
             aux_cat = self.dspark_aux_cat_buf[:rows]
-            sail_ops.inplace_act_quant_ue8m0(aux_cat)
+            if self.dspark_main_proj_is_fp8:
+                sail_ops.inplace_act_quant_ue8m0(aux_cat)
             mx = self.dspark_main_x_buf[:rows]
             torch.matmul(aux_cat, self.dspark_main_proj_bf16.t(), out=mx)
             sail_ops.rmsnorm_bf16(mx, self.dspark_main_norm_weight, eps=self.norm_eps, out=mx)
