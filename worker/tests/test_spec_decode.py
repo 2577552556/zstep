@@ -358,6 +358,7 @@ def test_deepseek_v41_dspark_guards_max_context_page_table_bounds(monkeypatch):
 
 def test_ragged_verify_graph_eligibility_and_packing() -> None:
     pytest.importorskip("torch")
+    pytest.importorskip("torch")
     from zstep_worker.models.deepseek_v41 import DeepSeekV41StepRunner
 
     # 3 sequences with ragged q_lens=[4, 2, 1], width=4, v_bucket=4
@@ -478,6 +479,7 @@ def test_ragged_verify_graph_eligibility_and_packing() -> None:
 def test_long_context_ragged_verify_graph_and_dspark_routing() -> None:
     """Ragged verify graph accepts 32K/100K sequences when bounded by long max_model_len,
     and DSpark drafter routes fused post-verify lookup cleanly between short and long sets."""
+    pytest.importorskip("torch")
     from zstep_worker.models.deepseek_v41 import DeepSeekV41StepRunner
     from zstep_worker.models.deepseek_v41_dspark import DeepSeekV41DSparkDrafter
 
