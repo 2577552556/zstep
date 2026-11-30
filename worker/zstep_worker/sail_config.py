@@ -19,12 +19,14 @@ from pathlib import Path
 VALID_WORKER_BACKENDS = frozenset({"auto", "cuda", "sail", "sm120"})
 VALID_SAIL_BACKENDS = VALID_WORKER_BACKENDS
 VALID_SAIL_SPARSE_ATTN_BACKENDS = frozenset(
-    {"auto", "flash_mla", "triton_tp8", "triton_splitk", "hggc_tp8"}
+    {"auto", "flash_mla", "triton_tp8", "triton_splitk", "triton_splitk_fast", "hggc_tp8"}
 )
 VALID_SAIL_MOE_PREFILL_BACKENDS = frozenset(
     {"triton_grouped", "dequant_acblas", "dequant_acblas_exact"}
 )
-VALID_SAIL_QKV_FUSION_MODES = frozenset({"separate", "fused_qkv_epilogue"})
+VALID_SAIL_QKV_FUSION_MODES = frozenset(
+    {"separate", "fused_qkv_epilogue", "fused_epilogue_exact"}
+)
 VALID_SAIL_ENGRAM_INDEXER_BACKENDS = frozenset(
     {"eager_py", "fused_hggc", "fused_hggc_ozaki", "fused_hggc_ozaki_tc"}
 )
@@ -71,6 +73,7 @@ class SailRuntimeConfig:
     mhc_backend: str = "legacy_2pass"
     longctx_graphs: int = 0
     ar_algo: str = "flat"
+    indexer_candidate_sparse: int = 0
     observe_path: str = ""
 
     @classmethod
@@ -205,14 +208,19 @@ class SailRuntimeConfig:
                 f"expected one of {sorted(VALID_SAIL_MHC_BACKENDS)}"
             )
         longctx_graphs = _sail_int("ZSTEP_SAIL_LONGCTX_GRAPHS", "longctx_graphs", 0)
-        if longctx_graphs not in (0, 1):
-            raise ValueError("sail_longctx_graphs must be 0 or 1")
+        if longctx_graphs not in (0, 1, 2):
+            raise ValueError("sail_longctx_graphs must be 0, 1, or 2")
         ar_algo = _sail_str("ZSTEP_SAIL_AR_ALGO", "ar_algo", "flat").lower()
         if ar_algo not in VALID_SAIL_AR_ALGOS:
             raise ValueError(
                 f"Unsupported ZSTEP_SAIL_AR_ALGO={ar_algo!r}; "
                 f"expected one of {sorted(VALID_SAIL_AR_ALGOS)}"
             )
+        indexer_candidate_sparse = _sail_int(
+            "ZSTEP_SAIL_INDEXER_CANDIDATE_SPARSE", "indexer_candidate_sparse", 0
+        )
+        if indexer_candidate_sparse not in (0, 1):
+            raise ValueError("sail_indexer_candidate_sparse must be 0 or 1")
         observe_path = env.get("ZSTEP_SAIL_OBSERVE_PATH", "").strip()
 
         return cls(
@@ -237,6 +245,7 @@ class SailRuntimeConfig:
             mhc_backend=mhc_backend,
             longctx_graphs=longctx_graphs,
             ar_algo=ar_algo,
+            indexer_candidate_sparse=indexer_candidate_sparse,
             observe_path=observe_path,
         )
 
@@ -253,5 +262,6 @@ class SailRuntimeConfig:
             f"sail_v4=(fmp={self.ar_fuse_mhc_post},"
             f"rtr={self.moe_router_mode},"
             f"mhc_bk={self.mhc_backend}) "
-            f"sail_v5=(lcg={self.longctx_graphs},ar_algo={self.ar_algo})"
+            f"sail_v5=(lcg={self.longctx_graphs},ar_algo={self.ar_algo}) "
+            f"sail_v6=(ics={self.indexer_candidate_sparse})"
         )

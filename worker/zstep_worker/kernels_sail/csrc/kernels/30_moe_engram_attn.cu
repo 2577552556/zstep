@@ -778,6 +778,142 @@ __global__ void fused_qkv_a_epilogue_bf16_kernel(
     }
 }
 
+// Gen-6 bit-exact epilogue: fuses `rmsnorm_bf16(qr)` + `act_quant_ue8m0(qr)` on separate `wq_a` output.
+__global__ void fused_qr_norm_quant_bf16_kernel(
+    __nv_bfloat16* __restrict__ qr_inout,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    __nv_bfloat16* __restrict__ qr_quant_out,
+    int q_rank,
+    int write_unquant,
+    float eps) {
+    __shared__ float s_warp[8];
+    const int64_t row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __nv_bfloat16* row_in = qr_inout + row * q_rank;
+
+    float sq = 0.0f;
+    for (int j = tid; j < q_rank; j += 256) {
+        const float v = __bfloat162float(row_in[j]);
+        sq += v * v;
+    }
+    sq = warp_sum(sq);
+    if (lane == 0) s_warp[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float bq = (lane < 8) ? s_warp[lane] : 0.0f;
+        bq = warp_sum(bq);
+        if (lane == 0) s_warp[0] = rsqrtf(bq / static_cast<float>(q_rank) + eps);
+    }
+    __syncthreads();
+    const float inv_q = s_warp[0];
+
+    __nv_bfloat16* qr_q = qr_quant_out + row * q_rank;
+    for (int base = 0; base < q_rank; base += 256) {
+        const int j = base + tid;
+        if (j < q_rank) {
+            const __nv_bfloat16 bf = __float2bfloat16(
+                __bfloat162float(row_in[j]) * inv_q * __bfloat162float(q_norm_w[j]));
+            if (write_unquant) {
+                row_in[j] = bf;
+            }
+            const float v = __bfloat162float(bf);
+            const float amax = fmaxf(warp_max(fabsf(v)), 1.0e-4f);
+            const float s = fast_round_pow2_scale(amax, 1.0f / 448.0f);
+            const float q = round_via_e4m3fn(fminf(fmaxf(v / s, -448.0f), 448.0f));
+            qr_q[j] = __float2bfloat16(q * s);
+        }
+    }
+}
+
+// Gen-6 bit-exact epilogue: fuses `rmsnorm(wkv)` + `RoPE(wkv)` + `UE8M0(wkv)` + `kv_arena` scatter.
+__global__ void fused_kv_norm_rope_quant_store_bf16_kernel(
+    const __nv_bfloat16* __restrict__ wkv_in,
+    const __nv_bfloat16* __restrict__ kv_norm_w,
+    const float* __restrict__ cos_sin,
+    const int32_t* __restrict__ positions,
+    const int64_t* __restrict__ swa_write_slots,
+    __nv_bfloat16* __restrict__ kv_arena,
+    int kv_dim,
+    int rope_dim,
+    int64_t layer_swa_base,
+    float eps) {
+    __shared__ float s_warp[8];
+    __shared__ __nv_bfloat16 s_kv[512];
+    const int64_t row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const __nv_bfloat16* row_in = wkv_in + row * kv_dim;
+
+    float sq = 0.0f;
+    for (int j = tid; j < kv_dim; j += 256) {
+        const float v = __bfloat162float(row_in[j]);
+        sq += v * v;
+    }
+    sq = warp_sum(sq);
+    if (lane == 0) s_warp[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float bkv = (lane < 8) ? s_warp[lane] : 0.0f;
+        bkv = warp_sum(bkv);
+        if (lane == 0) s_warp[0] = rsqrtf(bkv / static_cast<float>(kv_dim) + eps);
+    }
+    __syncthreads();
+    const float inv_kv = s_warp[0];
+
+    for (int j = tid; j < kv_dim; j += 256) {
+        s_kv[j] = __float2bfloat16(
+            __bfloat162float(row_in[j]) * inv_kv * __bfloat162float(kv_norm_w[j]));
+    }
+    __syncthreads();
+
+    const int pos = positions[row];
+    const int half_rd = rope_dim >> 1;
+    const int nope_kv = kv_dim - rope_dim;
+    if (pos >= 0 && tid < half_rd) {
+        const float* cs = cos_sin + static_cast<int64_t>(pos) * rope_dim;
+        const float re = __bfloat162float(s_kv[nope_kv + 2 * tid + 0]);
+        const float im = __bfloat162float(s_kv[nope_kv + 2 * tid + 1]);
+        const float c = cs[2 * tid + 0];
+        const float s = cs[2 * tid + 1];
+        s_kv[nope_kv + 2 * tid + 0] = __float2bfloat16(re * c - im * s);
+        s_kv[nope_kv + 2 * tid + 1] = __float2bfloat16(re * s + im * c);
+    }
+    __syncthreads();
+
+    const int64_t dst_slot = layer_swa_base + swa_write_slots[row];
+    __nv_bfloat16* kv_dst = kv_arena + dst_slot * kv_dim;
+    for (int base = 0; base < kv_dim; base += 256) {
+        const int j = base + tid;
+        if (j < kv_dim) {
+            const float v = __bfloat162float(s_kv[j]);
+            const float amax = fmaxf(warp_max(fabsf(v)), 1.0e-4f);
+            const float s = fast_round_pow2_scale(amax, 1.0f / 448.0f);
+            const float q = round_via_e4m3fn(fminf(fmaxf(v / s, -448.0f), 448.0f));
+            kv_dst[j] = __float2bfloat16(q * s);
+        }
+    }
+}
+
+// Gen-6 zero-alloc SWA top-k slot offset fill: replaces `torch.where` + `.copy_()` per layer.
+__global__ void fill_layer_swa_topk_i32_kernel(
+    const int32_t* __restrict__ base_swa_win_slots,
+    int32_t* __restrict__ out_topk,
+    int64_t rows,
+    int width,
+    int out_stride,
+    int32_t layer_swa_base) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = rows * width;
+    if (idx >= total) return;
+    const int64_t row = idx / width;
+    const int col = static_cast<int>(idx - row * width);
+    const int32_t v = base_swa_win_slots[idx];
+    out_topk[row * out_stride + col] = (v >= 0) ? (layer_swa_base + v) : -1;
+}
+
 // Splits `q_and_idx` (`[rows, 4608]` = `8*512 + 4*128`), applies RoPE(64) to both,
 // and FP4(block=32, UE8M0) quantizes `q_idx` into `q_idx_out`!
 __global__ void fused_q_idx_epilogue_bf16_kernel(

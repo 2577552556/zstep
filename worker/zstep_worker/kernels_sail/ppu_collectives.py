@@ -67,7 +67,7 @@ def get_sail_ops_extension():
     global _SAIL_EXT
     if _SAIL_EXT is None:
         _SAIL_EXT = load_inline(
-            name="zstep_sail_ops_v10_ext",
+            name="zstep_sail_ops_v12_ext",
             cpp_sources=[_CPP_SOURCE],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
@@ -84,6 +84,11 @@ def get_sail_ops_extension():
                 "launch_hier_icn_allreduce_bf16",
                 "launch_ring4_icn_allreduce_bf16",
                 "launch_ring4_icn_allreduce_f32",
+                "launch_fused_qr_norm_quant_bf16",
+                "launch_fused_kv_norm_rope_quant_store_bf16",
+                "launch_fill_layer_swa_topk_i32",
+                "launch_cand_mask_tile_union_compact",
+                "launch_indexer_longctx_topk512_compact_slots",
                 "launch_icn_allgather_bf16",
                 "launch_local_top2_bf16",
                 "launch_icn_tp8_top2_gather",

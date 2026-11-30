@@ -335,7 +335,16 @@ def _triton_sparse_attn_tp8_kernel(
     tl.store(out_ptrs, out_tile, mask=valid_h[:, None])
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=("max_topk", "sm_scale"),
+    do_not_specialize_on_alignment=(
+        "q_ptr",
+        "kv_arena_ptr",
+        "attn_sink_ptr",
+        "topk_idxs_ptr",
+        "out_ptr",
+    ),
+)
 def _triton_sparse_attn_fast_kernel(
     q_ptr,
     kv_arena_ptr,
@@ -566,14 +575,209 @@ def _triton_indexer_paged_score_kernel(
     )
 
 
+@triton.jit(
+    do_not_specialize=("max_topk", "split_k", "sm_scale"),
+    do_not_specialize_on_alignment=(
+        "q_ptr",
+        "kv_arena_ptr",
+        "topk_idxs_ptr",
+        "partial_acc_ptr",
+        "partial_m_ptr",
+        "partial_l_ptr",
+    ),
+)
+def _triton_sparse_attn_splitk_fast_stage1_kernel(
+    q_ptr,
+    kv_arena_ptr,
+    topk_idxs_ptr,
+    partial_acc_ptr,
+    partial_m_ptr,
+    partial_l_ptr,
+    max_topk,
+    split_k,
+    sm_scale,
+    BLOCK_K: tl.constexpr,
+):
+    """Gen-6 Flash-Decoding Split-K Stage-1 with empty-block (`slots < 0`) early-skip."""
+    row = tl.program_id(0)
+    sp = tl.program_id(1)
+    offs_h16 = tl.arange(0, 16)
+    valid_h = offs_h16 < 8
+    safe_h = tl.where(valid_h, offs_h16, 0)
+    offs_d = tl.arange(0, 512)
+
+    chunk_blocks = tl.cdiv(tl.cdiv(max_topk, BLOCK_K), split_k)
+    t_start = sp * chunk_blocks * BLOCK_K
+    t_end = tl.minimum(max_topk, t_start + chunk_blocks * BLOCK_K)
+
+    m_i = tl.full((16,), -1.0e30, dtype=tl.float32)
+    l_i = tl.zeros((16,), dtype=tl.float32)
+    acc_o = tl.zeros((16, 512), dtype=tl.float32)
+
+    if t_start < t_end:
+        q_ptrs = q_ptr + (row.to(tl.int64) * 8 + safe_h[:, None]) * 512 + offs_d[None, :]
+        q_tile = tl.load(q_ptrs, mask=valid_h[:, None], other=0.0).to(tl.bfloat16)
+        offs_t = tl.arange(0, BLOCK_K)
+        for t_base in range(t_start, t_end, BLOCK_K):
+            t_idx = t_base + offs_t
+            in_range = t_idx < t_end
+            slots = tl.load(
+                topk_idxs_ptr + row.to(tl.int64) * max_topk + t_idx,
+                mask=in_range,
+                other=-1,
+            )
+            if tl.max(slots, axis=0) >= 0:
+                valid_t = in_range & (slots >= 0)
+                safe_slots = tl.where(valid_t, slots, 0).to(tl.int64)
+                kv_tile = tl.load(
+                    kv_arena_ptr + safe_slots[:, None] * 512 + offs_d[None, :],
+                    mask=valid_t[:, None],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                scores = tl.dot(q_tile, tl.trans(kv_tile)) * sm_scale
+                scores = tl.where(valid_t[None, :], scores, -float("inf"))
+                block_max = tl.max(scores, axis=1)
+                m_new = tl.maximum(m_i, block_max)
+                alpha = tl.exp(m_i - m_new)
+                p = tl.exp(scores - m_new[:, None])
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc_o = acc_o * alpha[:, None] + tl.dot(p.to(tl.bfloat16), kv_tile)
+                m_i = m_new
+
+    base_part = (row.to(tl.int64) * split_k + sp) * 8
+    tl.store(partial_m_ptr + base_part + safe_h, m_i, mask=valid_h)
+    tl.store(partial_l_ptr + base_part + safe_h, l_i, mask=valid_h)
+    tl.store(
+        partial_acc_ptr + (base_part + safe_h[:, None]) * 512 + offs_d[None, :],
+        acc_o,
+        mask=valid_h[:, None],
+    )
+
+
+@triton.jit(
+    do_not_specialize=(
+        "weight_scale",
+        "compress_ratio",
+        "lat_pp",
+        "bt_width",
+        "compact_c",
+        "cand_block_size",
+        "rows",
+    ),
+    do_not_specialize_on_alignment=(
+        "q_ptr",
+        "w_ptr",
+        "k_cache_ptr",
+        "mla_bt_row_ptr",
+        "active_blk_ids_ptr",
+        "pos_ptr",
+        "scores_ptr",
+    ),
+)
+def _triton_indexer_paged_score_compact_kernel(
+    q_ptr,  # [rows, 4, 128] bf16
+    w_ptr,  # [rows, 4] bf16
+    k_cache_ptr,  # [num_pages, lat_pp, 128] bf16
+    mla_bt_row_ptr,  # [bt_width] int32 (single sequence row)
+    active_blk_ids_ptr,  # [num_active_blks] int32
+    pos_ptr,  # [rows] int32
+    scores_ptr,  # [rows, compact_c] fp32
+    weight_scale,
+    compress_ratio,
+    lat_pp,
+    bt_width,
+    compact_c,
+    cand_block_size,
+    rows,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Gen-6 Candidate-Sparse AIU Tensor-Core paged Indexer scoring over compact active blocks."""
+    pid_m = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_ci = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    offs_d = tl.arange(0, 128)
+    mask_m = offs_m < rows
+    mask_ci = offs_ci < compact_c
+
+    pos = tl.load(pos_ptr + offs_m, mask=mask_m, other=-1)
+    comp_len = tl.maximum((pos + 1) // compress_ratio, 0)
+    max_cl = tl.max(comp_len, axis=0)
+
+    blk_slot = offs_ci // cand_block_size
+    in_blk = offs_ci - blk_slot * cand_block_size
+    orig_blk = tl.load(
+        active_blk_ids_ptr + tl.where(mask_ci, blk_slot, 0),
+        mask=mask_ci,
+        other=0,
+    )
+    orig_c = orig_blk * cand_block_size + in_blk
+
+    if tl.min(tl.where(mask_ci, orig_c, max_cl), axis=0) >= max_cl:
+        tl.store(
+            scores_ptr + offs_m[:, None].to(tl.int64) * compact_c + offs_ci[None, :],
+            tl.zeros((BLOCK_M, BLOCK_C), dtype=tl.float32),
+            mask=mask_m[:, None] & mask_ci[None, :],
+        )
+        return
+
+    page_col = orig_c // lat_pp
+    in_page = orig_c - page_col * lat_pp
+    valid_pcol = mask_ci & (page_col < bt_width)
+    phys_p = tl.load(
+        mla_bt_row_ptr + tl.where(valid_pcol, page_col, 0),
+        mask=valid_pcol,
+        other=0,
+    )
+    valid_k = valid_pcol & (phys_p > 0)
+    k_slot = tl.where(valid_k, phys_p.to(tl.int64) * lat_pp + in_page, 0)
+    k_tile = tl.load(
+        k_cache_ptr + k_slot[:, None] * 128 + offs_d[None, :],
+        mask=valid_k[:, None],
+        other=0.0,
+    ).to(tl.bfloat16)
+    k_t = tl.trans(k_tile)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_C), dtype=tl.float32)
+    for h in tl.static_range(4):
+        q_h = tl.load(
+            q_ptr + (offs_m[:, None].to(tl.int64) * 4 + h) * 128 + offs_d[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+        w_h = (
+            tl.load(w_ptr + offs_m.to(tl.int64) * 4 + h, mask=mask_m, other=0.0).to(tl.float32)
+            * weight_scale
+        )
+        dot = tl.dot(q_h, k_t).to(tl.bfloat16).to(tl.float32)
+        acc += tl.maximum(dot, 0.0) * w_h[:, None]
+
+    valid_entry = (
+        mask_m[:, None]
+        & mask_ci[None, :]
+        & (orig_c[None, :] < comp_len[:, None])
+        & valid_k[None, :]
+    )
+    acc = tl.where(valid_entry, acc, 0.0)
+    tl.store(
+        scores_ptr + offs_m[:, None].to(tl.int64) * compact_c + offs_ci[None, :],
+        acc,
+        mask=mask_m[:, None] & mask_ci[None, :],
+    )
+
+
 def watched_sail_triton_kernels() -> list[tuple[str, object]]:
     return [
         ("sail_moe_gate_up", _mxfp4_moe_grouped_gate_up_kernel),
         ("sail_moe_down", _mxfp4_moe_grouped_down_kernel),
         ("sail_moe_combine", _moe_combine_pairs_and_shared_kernel),
         ("sail_sparse_attn_tp8", _triton_sparse_attn_tp8_kernel),
+        ("sail_sparse_attn_fast", _triton_sparse_attn_fast_kernel),
         ("sail_sparse_attn_splitk", _triton_sparse_attn_splitk_stage1_kernel),
+        ("sail_sparse_attn_splitk_fast", _triton_sparse_attn_splitk_fast_stage1_kernel),
         ("sail_indexer_paged_tc", _triton_indexer_paged_score_kernel),
+        ("sail_indexer_paged_tc_compact", _triton_indexer_paged_score_compact_kernel),
     ]
 
 
@@ -1021,11 +1225,11 @@ def indexer_paged_score_tc(
     bt_width: int,
     eff_max_c: int,
 ) -> torch.Tensor:
-    """Single-sequence AIU Tensor-Core paged Indexer scoring (`BLOCK_M=64, BLOCK_C=64, nw=4`)."""
+    """Single-sequence AIU Tensor-Core paged Indexer scoring (`BLOCK_M=64, BLOCK_C=128, nw=8`)."""
     rows = int(q_idx.shape[0])
     if rows <= 0 or eff_max_c <= 0:
         return scores_out
-    grid = (triton.cdiv(rows, 64), triton.cdiv(eff_max_c, 64))
+    grid = (triton.cdiv(rows, 64), triton.cdiv(eff_max_c, 128))
     _triton_indexer_paged_score_kernel[grid](
         q_idx,
         w_idx,
@@ -1040,8 +1244,8 @@ def indexer_paged_score_tc(
         int(eff_max_c),
         rows,
         BLOCK_M=64,
-        BLOCK_C=64,
-        num_warps=4,
+        BLOCK_C=128,
+        num_warps=8,
     )
     return scores_out
 
@@ -1637,7 +1841,8 @@ def sparse_attn_tp8_forward(
         out.copy_((out_pad[:, :8, :].float() * scale_sink.unsqueeze(-1)).to(torch.bfloat16))
         return out
 
-    if eff_backend == "triton_splitk":
+    if eff_backend in ("triton_splitk", "triton_splitk_fast"):
+        use_fast = eff_backend == "triton_splitk_fast"
         if rows <= 32 and max_topk >= 256:
             sk = 8 if rows <= 8 else 4
             if (
@@ -1647,7 +1852,12 @@ def sparse_attn_tp8_forward(
             ):
                 ext = get_sail_ops_extension()
                 stream_handle = torch.cuda.current_stream(q.device).cuda_stream
-                _triton_sparse_attn_splitk_stage1_kernel[(rows, sk)](
+                stage1_kernel = (
+                    _triton_sparse_attn_splitk_fast_stage1_kernel
+                    if use_fast
+                    else _triton_sparse_attn_splitk_stage1_kernel
+                )
+                stage1_kernel[(rows, sk)](
                     q,
                     kv_arena,
                     topk_idxs,
@@ -1670,7 +1880,10 @@ def sparse_attn_tp8_forward(
                     stream_handle,
                 )
                 return out
-        _triton_sparse_attn_tp8_kernel[(rows,)](
+        fallback_kernel = (
+            _triton_sparse_attn_fast_kernel if use_fast else _triton_sparse_attn_tp8_kernel
+        )
+        fallback_kernel[(rows,)](
             q,
             kv_arena,
             attn_sink,
@@ -1712,3 +1925,167 @@ def sparse_attn_tp8_forward(
         stream_handle,
     )
     return out
+
+
+def fused_qr_norm_quant(
+    qr_inout: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    *,
+    qr_quant_out: torch.Tensor,
+    write_unquant: bool = False,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    ext = get_sail_ops_extension()
+    stream_handle = torch.cuda.current_stream(qr_inout.device).cuda_stream
+    ext.launch_fused_qr_norm_quant_bf16(
+        qr_inout,
+        q_norm_weight,
+        qr_quant_out,
+        1 if write_unquant else 0,
+        float(eps),
+        stream_handle,
+    )
+    return qr_quant_out
+
+
+def fused_kv_norm_rope_quant_store(
+    wkv_in: torch.Tensor,
+    kv_norm_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions: torch.Tensor,
+    swa_write_slots: torch.Tensor,
+    *,
+    kv_arena: torch.Tensor,
+    layer_swa_base: int,
+    rope_dim: int = 64,
+    eps: float = 1e-6,
+) -> None:
+    ext = get_sail_ops_extension()
+    stream_handle = torch.cuda.current_stream(wkv_in.device).cuda_stream
+    ext.launch_fused_kv_norm_rope_quant_store_bf16(
+        wkv_in,
+        kv_norm_weight,
+        cos_sin,
+        positions,
+        swa_write_slots,
+        kv_arena,
+        int(rope_dim),
+        int(layer_swa_base),
+        float(eps),
+        stream_handle,
+    )
+
+
+def fill_layer_swa_topk(
+    base_swa_win_slots: torch.Tensor,
+    out_topk: torch.Tensor,
+    *,
+    layer_swa_base: int,
+) -> None:
+    ext = get_sail_ops_extension()
+    stream_handle = torch.cuda.current_stream(base_swa_win_slots.device).cuda_stream
+    ext.launch_fill_layer_swa_topk_i32(
+        base_swa_win_slots,
+        out_topk,
+        int(layer_swa_base),
+        stream_handle,
+    )
+
+
+def cand_mask_tile_union_compact(
+    cand_blk_mask: torch.Tensor,
+    *,
+    active_blk_ids_out: torch.Tensor,
+    num_active_blks_out: torch.Tensor,
+    num_blk: int,
+) -> int:
+    ext = get_sail_ops_extension()
+    stream_handle = torch.cuda.current_stream(cand_blk_mask.device).cuda_stream
+    ext.launch_cand_mask_tile_union_compact(
+        cand_blk_mask,
+        active_blk_ids_out,
+        num_active_blks_out,
+        int(num_blk),
+        stream_handle,
+    )
+    return int(num_active_blks_out[0].item())
+
+
+def indexer_paged_score_tc_compact(
+    q_idx: torch.Tensor,
+    w_idx: torch.Tensor,
+    k_cache: torch.Tensor,
+    mla_bt_row: torch.Tensor,
+    active_blk_ids: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    scores_out: torch.Tensor,
+    weight_scale: float,
+    compress_ratio: int,
+    lat_pp: int,
+    bt_width: int,
+    compact_c: int,
+    cand_block_size: int = 8,
+) -> torch.Tensor:
+    rows = int(q_idx.shape[0])
+    if rows <= 0 or compact_c <= 0:
+        return scores_out
+    block_m = 64
+    block_c = 64
+    grid = (triton.cdiv(rows, block_m), triton.cdiv(compact_c, block_c))
+    _triton_indexer_paged_score_compact_kernel[grid](
+        q_idx,
+        w_idx,
+        k_cache,
+        mla_bt_row,
+        active_blk_ids,
+        positions,
+        scores_out,
+        float(weight_scale),
+        int(compress_ratio),
+        int(lat_pp),
+        int(bt_width),
+        int(compact_c),
+        int(cand_block_size),
+        rows,
+        BLOCK_M=block_m,
+        BLOCK_C=block_c,
+        num_warps=4,
+    )
+    return scores_out
+
+
+def indexer_longctx_topk512_compact_slots(
+    scores_red: torch.Tensor,
+    cand_blk_mask: torch.Tensor,
+    active_blk_ids: torch.Tensor,
+    mla_bt: torch.Tensor,
+    row_seq_ids: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    shared_full_topk: torch.Tensor,
+    compress_ratio: int,
+    lat_pp: int,
+    bt_width: int,
+    compact_c: int,
+    mla_arena_base: int,
+    cand_block_size: int = 8,
+) -> None:
+    ext = get_sail_ops_extension()
+    stream_handle = torch.cuda.current_stream(scores_red.device).cuda_stream
+    ext.launch_indexer_longctx_topk512_compact_slots(
+        scores_red,
+        cand_blk_mask,
+        active_blk_ids,
+        mla_bt,
+        row_seq_ids,
+        positions,
+        shared_full_topk,
+        int(compress_ratio),
+        int(lat_pp),
+        int(bt_width),
+        int(compact_c),
+        int(mla_arena_base),
+        int(cand_block_size),
+        stream_handle,
+    )

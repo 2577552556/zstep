@@ -1498,6 +1498,9 @@ class DeepSeekV41SailStepRunner:
         self.lm_head_dtype = self.runtime_config.sail_lm_head_dtype
         self.ar_fuse_mhc_post = int(self.runtime_config.sail_ar_fuse_mhc_post)
         self.longctx_graphs = int(self.runtime_config.sail_longctx_graphs)
+        self.indexer_candidate_sparse = int(
+            self.runtime_config.sail_indexer_candidate_sparse
+        )
         ar_blocks = int(self.runtime_config.sail_ar_blocks or allreduce_blocks)
         ar_threads = int(self.runtime_config.sail_ar_threads or allreduce_threads)
 
@@ -1518,7 +1521,7 @@ class DeepSeekV41SailStepRunner:
             (self.max_model_len + 127) // 128,
         )
         self.decode_graph_max_seq_len = min(self.max_model_len, 2048)
-        if self.longctx_graphs == 1 and self.max_model_len > 2048:
+        if self.longctx_graphs >= 1 and self.max_model_len > 2048:
             lc_tiers = [2048]
             for t in (10240, 18432):
                 if t < self.max_model_len:
@@ -1558,10 +1561,11 @@ class DeepSeekV41SailStepRunner:
             and self.num_spec_tokens > 0
             and not self.runtime_config.disable_verify_graphs
         )
+        lc_decode_cap = 32 if self.longctx_graphs >= 2 else 16
         self._max_lc_graph_rows: int = (
-            max(16, 8 * (self.num_spec_tokens + 1))
-            if (self.longctx_graphs == 1 and has_verify_spec)
-            else (16 if self.longctx_graphs == 1 else 0)
+            max(lc_decode_cap, 8 * (self.num_spec_tokens + 1))
+            if (self.longctx_graphs >= 1 and has_verify_spec)
+            else (lc_decode_cap if self.longctx_graphs >= 1 else 0)
         )
         ar_algo = str(self.runtime_config.sail_ar_algo)
         max_lc_tier = self.decode_graph_tiers[-1]
@@ -2632,6 +2636,10 @@ class DeepSeekV41SailStepRunner:
         self.cand_blk_mask_buf = torch.zeros(
             (max_t * max_mask_words,), dtype=torch.int32, device=dev
         )
+        self.active_cand_blks_buf = torch.zeros(
+            (max(1, max_cand_blks),), dtype=torch.int32, device=dev
+        )
+        self.num_active_cand_blks_buf = torch.zeros((1,), dtype=torch.int32, device=dev)
 
         # Final head & DSpark auxiliary hidden workspaces
         self.decode_hidden_gpu = torch.zeros(
@@ -3159,6 +3167,77 @@ class DeepSeekV41SailStepRunner:
             for lo in range(0, rows, row_tile):
                 hi = min(rows, lo + row_tile)
                 t_rows = hi - lo
+                tile_cand_mask = (
+                    cand_out_u32[lo:hi]
+                    if (use_cand_u32 and cand_out_u32 is not None)
+                    else None
+                )
+                use_compact_cand = (
+                    self.indexer_candidate_sparse == 1
+                    and tile_cand_mask is not None
+                    and not need_cand_src
+                    and eff_max_c > self.candidate_topk_blocks * self.candidate_block_size
+                )
+                compact_c = 0
+                if use_compact_cand:
+                    assert tile_cand_mask is not None
+                    n_active_blks = sail_ops.cand_mask_tile_union_compact(
+                        tile_cand_mask,
+                        active_blk_ids_out=self.active_cand_blks_buf,
+                        num_active_blks_out=self.num_active_cand_blks_buf,
+                        num_blk=num_blk,
+                    )
+                    cand_c = n_active_blks * self.candidate_block_size
+                    if 0 < cand_c < (eff_max_c * 3) // 4:
+                        compact_c = cand_c
+                if compact_c > 0:
+                    assert tile_cand_mask is not None
+                    sc_loc = self.idx_scores_local_buf[: t_rows * compact_c].view(
+                        t_rows, compact_c
+                    )
+                    sc_red = self.idx_scores_red_buf[: t_rows * compact_c].view(
+                        t_rows, compact_c
+                    )
+                    for s_i, s_beg, s_end in seq_spans:
+                        sub_lo = max(lo, s_beg)
+                        sub_hi = min(hi, s_end)
+                        if sub_hi <= sub_lo:
+                            continue
+                        sc_sub = sc_loc[sub_lo - lo : sub_hi - lo]
+                        sail_ops.indexer_paged_score_tc_compact(
+                            q_idx[sub_lo:sub_hi],
+                            w_idx[sub_lo:sub_hi],
+                            self.indexer_k_cache[kv_src],
+                            self.mla_bt_gpu[s_i],
+                            self.active_cand_blks_buf,
+                            pos_i32[sub_lo:sub_hi],
+                            scores_out=sc_sub,
+                            weight_scale=self.index_weight_scale,
+                            compress_ratio=cr,
+                            lat_pp=lat_pp,
+                            bt_width=self.bt_width,
+                            compact_c=compact_c,
+                            cand_block_size=self.candidate_block_size,
+                        )
+                    ev_ar = self.observer.begin("icn_allreduce")
+                    self.icn_comm.all_reduce_f32(sc_loc, output=sc_red)
+                    self.observer.end(ev_ar)
+                    sail_ops.indexer_longctx_topk512_compact_slots(
+                        sc_red,
+                        tile_cand_mask,
+                        self.active_cand_blks_buf,
+                        self.mla_bt_gpu[:num_seqs],
+                        self.row_seq_ids_gpu[lo:hi],
+                        pos_i32[lo:hi],
+                        shared_full_topk=self.shared_full_topk_buf[lo:hi],
+                        compress_ratio=cr,
+                        lat_pp=lat_pp,
+                        bt_width=self.bt_width,
+                        compact_c=compact_c,
+                        mla_arena_base=self.mla_arena_base[kv_src],
+                        cand_block_size=self.candidate_block_size,
+                    )
+                    continue
                 sc_loc = self.idx_scores_local_buf[: t_rows * eff_max_c].view(t_rows, eff_max_c)
                 sc_red = self.idx_scores_red_buf[: t_rows * eff_max_c].view(t_rows, eff_max_c)
                 for s_i, s_beg, s_end in seq_spans:
@@ -3211,11 +3290,6 @@ class DeepSeekV41SailStepRunner:
                         block_size=self.candidate_block_size,
                         topk_blocks=self.candidate_topk_blocks,
                     )
-                tile_cand_mask = (
-                    cand_out_u32[lo:hi]
-                    if (use_cand_u32 and cand_out_u32 is not None)
-                    else None
-                )
                 if eff_max_c <= 2048 and tile_cand_mask is None:
                     sail_ops.indexer_topk512_slots(
                         sc_red,
@@ -3354,7 +3428,7 @@ class DeepSeekV41SailStepRunner:
             )
             return None if idx.is_candidate_source else candidates_mask
 
-        if (tc_ei or self.longctx_graphs == 1) and can_radix_lc:
+        if (tc_ei or self.longctx_graphs >= 1) and can_radix_lc:
             if need_cand_src:
                 cand_u32 = self.cand_blk_mask_buf[: rows * mask_words].view(rows, mask_words)
                 sail_ops.indexer_candidate_blocks(
@@ -3476,12 +3550,17 @@ class DeepSeekV41SailStepRunner:
         phys_swa_p = self.swa_bt_gpu[seq_ids_2d, (safe_wp // 128).to(torch.int64)]
         valid_swa = valid_win & (phys_swa_p > 0)
         base_swa_win_slots = phys_swa_p * 128 + (safe_wp % 128)
+        base_swa_win_slots_masked = torch.where(
+            valid_swa, base_swa_win_slots.to(torch.int32), -1
+        )
         swa_write_base = self.swa_write_slots_gpu[:rows]
 
         candidates_mask: torch.Tensor | None = None
         cached_k_seq: dict[tuple[int, int], torch.Tensor] = {}
         dspark_slot_idx = 0
         fused_qkv = self.qkv_fusion_mode == "fused_qkv_epilogue"
+        fused_epilogue_exact = self.qkv_fusion_mode == "fused_epilogue_exact"
+        use_fused_norm_quant = fused_qkv or fused_epilogue_exact
 
         for lid, lw in enumerate(self.layers):
             h_cur = self.h_stream_buf[0][:rows]
@@ -3530,7 +3609,7 @@ class DeepSeekV41SailStepRunner:
             )
             x_norm = self.normed_buf[:rows]
             need_x_norm = lw.compressor is not None or lw.indexer is not None
-            if fused_qkv:
+            if use_fused_norm_quant:
                 sail_ops.mhc_pre_rmsnorm_quant(
                     h_cur,
                     pm_cur,
@@ -3595,12 +3674,36 @@ class DeepSeekV41SailStepRunner:
                     sail_ops.apply_rope_inplace(
                         q, cos_sin, pos_i32, rope_dim=64, inverse=False
                     )
-            else:
-                q_in = (
-                    self.act_quant_buf[:rows]
-                    if fused_qkv
-                    else sail_ops.act_quant_ue8m0(x_norm, out=self.act_quant_buf[:rows])
+            elif fused_epilogue_exact:
+                q_in = self.act_quant_buf[:rows]
+                torch.matmul(q_in, lw.wq_a_bf16.t(), out=qr)
+                qr_for_q = self.qr_quant_buf[:rows]
+                sail_ops.fused_qr_norm_quant(
+                    qr,
+                    lw.q_norm_weight,
+                    qr_quant_out=qr_for_q,
+                    write_unquant=(lw.indexer is not None),
+                    eps=self.norm_eps,
                 )
+                wkv_out = self.kv_buf[:rows]
+                torch.matmul(q_in, lw.wkv_bf16.t(), out=wkv_out)
+                sail_ops.fused_kv_norm_rope_quant_store(
+                    wkv_out,
+                    lw.kv_norm_weight,
+                    cos_sin,
+                    pos_i32,
+                    swa_write_base,
+                    kv_arena=self.kv_arena,
+                    layer_swa_base=layer_swa_base,
+                    rope_dim=64,
+                    eps=self.norm_eps,
+                )
+                q_flat = self.q_buf[:rows].view(rows, -1)
+                torch.matmul(qr_for_q, lw.wq_b_bf16.t(), out=q_flat)
+                q = q_flat.view(rows, 8, self.head_dim)
+                sail_ops.apply_rope_inplace(q, cos_sin, pos_i32, rope_dim=64, inverse=False)
+            else:
+                q_in = sail_ops.act_quant_ue8m0(x_norm, out=self.act_quant_buf[:rows])
                 torch.matmul(q_in, lw.wq_a_bf16.t(), out=qr)
                 sail_ops.rmsnorm_bf16(qr, lw.q_norm_weight, eps=self.norm_eps, out=qr)
 
@@ -3622,9 +3725,16 @@ class DeepSeekV41SailStepRunner:
                 sail_ops.apply_rope_inplace(q, cos_sin, pos_i32, rope_dim=64, inverse=False)
             self.observer.end(ev_qkv)
 
-            layer_swa_topk = torch.where(valid_swa, layer_swa_base + base_swa_win_slots, -1)
             if lw.compress_ratio == 0:
-                self.swa_only_topk_buf[:rows].copy_(layer_swa_topk)
+                if fused_epilogue_exact:
+                    sail_ops.fill_layer_swa_topk(
+                        base_swa_win_slots_masked,
+                        self.swa_only_topk_buf[:rows],
+                        layer_swa_base=layer_swa_base,
+                    )
+                else:
+                    layer_swa_topk = torch.where(valid_swa, layer_swa_base + base_swa_win_slots, -1)
+                    self.swa_only_topk_buf[:rows].copy_(layer_swa_topk)
                 topk_idxs = self.swa_only_topk_buf[:rows]
             else:
                 if lw.compressor is not None or lw.indexer is not None:
@@ -3645,7 +3755,15 @@ class DeepSeekV41SailStepRunner:
                         cached_k_seq=cached_k_seq,
                     )
                     self.observer.end(ev_ci)
-                self.shared_full_topk_buf[:rows, :128].copy_(layer_swa_topk)
+                if fused_epilogue_exact:
+                    sail_ops.fill_layer_swa_topk(
+                        base_swa_win_slots_masked,
+                        self.shared_full_topk_buf[:rows],
+                        layer_swa_base=layer_swa_base,
+                    )
+                else:
+                    layer_swa_topk = torch.where(valid_swa, layer_swa_base + base_swa_win_slots, -1)
+                    self.shared_full_topk_buf[:rows, :128].copy_(layer_swa_topk)
                 topk_idxs = self.shared_full_topk_buf[:rows]
 
             ev_sa = self.observer.begin("sparse_attn_tp8")
@@ -3671,7 +3789,7 @@ class DeepSeekV41SailStepRunner:
             self.observer.end(ev_sa)
 
             ev_o = self.observer.begin("attn_qkv_o_proj")
-            if fused_qkv:
+            if use_fused_norm_quant:
                 sail_ops.fused_inv_rope_act_quant(attn_o, cos_sin, pos_i32, rope_dim=64)
                 o_flat = attn_o.view(rows, 4096)
             else:
@@ -3729,7 +3847,7 @@ class DeepSeekV41SailStepRunner:
                 hc_eps=self.hc_eps,
                 sinkhorn_iters=self.hc_sinkhorn_iters,
             )
-            if fused_qkv:
+            if use_fused_norm_quant:
                 sail_ops.mhc_pre_rmsnorm_quant(
                     h_mid,
                     attn_pre,
@@ -3987,11 +4105,20 @@ class DeepSeekV41SailStepRunner:
         )
 
         for tier in self.decode_graph_tiers:
-            tier_decode_buckets = (
-                decode_buckets
-                if tier <= 2048
-                else [b for b in (1, 2, 4, 8, 16) if b <= self.max_graph_bucket]
-            )
+            if tier <= 2048:
+                tier_decode_buckets = decode_buckets
+            elif self.longctx_graphs >= 2 and tier <= 10240:
+                tier_decode_buckets = [
+                    b for b in (1, 2, 4, 8, 16, 24, 32, 64) if b <= self.max_graph_bucket
+                ]
+            elif self.longctx_graphs >= 2 and tier <= 32768:
+                tier_decode_buckets = [
+                    b for b in (1, 2, 4, 8, 16, 24, 32) if b <= self.max_graph_bucket
+                ]
+            else:
+                tier_decode_buckets = [
+                    b for b in (1, 2, 4, 8, 16) if b <= self.max_graph_bucket
+                ]
             tier_dgraphs: dict[int, torch.cuda.CUDAGraph] = {}
             for b in tier_decode_buckets:
                 self.token_ids_gpu[:b].zero_()
