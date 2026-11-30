@@ -12,15 +12,15 @@ use serde_json::{Map, Value, json};
 
 use crate::{ChatTemplateFormat, Result, TokenizerError};
 
-/// DeepSeek DSML markup tags (matching `encoding_dsv32.py` / `encoding.py`).
-pub const DSML_FUNCTION_CALLS_START: &str = "<｜DSML｜function_calls>";
-pub const DSML_FUNCTION_CALLS_END: &str = "</｜DSML｜function_calls>";
-pub const DSML_TOOL_CALLS_START: &str = "<｜DSML｜tool_calls>";
-pub const DSML_TOOL_CALLS_END: &str = "</｜DSML｜tool_calls>";
-pub const DSML_INVOKE_PREFIX: &str = "<｜DSML｜invoke ";
-pub const DSML_INVOKE_END: &str = "</｜DSML｜invoke>";
-pub const DSML_PARAM_PREFIX: &str = "<｜DSML｜parameter ";
-pub const DSML_PARAM_END: &str = "</｜DSML｜parameter>";
+/// DeepSeek-V4.1 DSML tags (`encoding.py`: leading space in the tag name).
+pub const DSML_FUNCTION_CALLS_START: &str = "<｜DSML｜ calls>";
+pub const DSML_FUNCTION_CALLS_END: &str = "</｜DSML｜ calls>";
+pub const DSML_TOOL_CALLS_START: &str = "<｜DSML｜ calls>";
+pub const DSML_TOOL_CALLS_END: &str = "</｜DSML｜ calls>";
+pub const DSML_INVOKE_PREFIX: &str = "<｜DSML｜ invoke ";
+pub const DSML_INVOKE_END: &str = "</｜DSML｜ invoke>";
+pub const DSML_PARAM_PREFIX: &str = "<｜DSML｜ parameter ";
+pub const DSML_PARAM_END: &str = "</｜DSML｜ parameter>";
 pub const DSML_FUNCTION_RESULTS_START: &str = "<function_results>";
 pub const DSML_FUNCTION_RESULTS_END: &str = "</function_results>";
 
@@ -218,11 +218,11 @@ pub fn render_deepseek_tools_prompt(
     }
     out.push_str(
         "\nTo invoke one or more tools, output a DSML block in this exact format:\n\
-         <｜DSML｜function_calls>\n\
-         <｜DSML｜invoke name=\"$FUNCTION_NAME\">\n\
-         <｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n\
-         </｜DSML｜invoke>\n\
-         </｜DSML｜function_calls>\n\
+         <｜DSML｜ calls>\n\
+         <｜DSML｜ invoke name=\"$FUNCTION_NAME\">\n\
+         <｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n\
+         </｜DSML｜ invoke>\n\
+         </｜DSML｜ calls>\n\
          Set `string=\"true\"` for string values and `string=\"false\"` with valid JSON for numbers, booleans, arrays, or objects.",
     );
     match choice {
@@ -322,20 +322,20 @@ pub fn render_deepseek_tool_calls(raw: &Value) -> Result<String> {
     out.push_str(DSML_FUNCTION_CALLS_START);
     out.push('\n');
     for (name, args) in calls {
-        out.push_str(&format!("<｜DSML｜invoke name=\"{name}\">\n"));
+        out.push_str(&format!("<｜DSML｜ invoke name=\"{name}\">\n"));
         match args {
             Value::Object(map) => {
                 for (k, v) in map {
                     match v {
                         Value::String(s) => {
                             out.push_str(&format!(
-                                "<｜DSML｜parameter name=\"{k}\" string=\"true\">{s}</｜DSML｜parameter>\n"
+                                "<｜DSML｜ parameter name=\"{k}\" string=\"true\">{s}</｜DSML｜ parameter>\n"
                             ));
                         }
                         other => {
                             let j = serde_json::to_string(&other).unwrap_or_default();
                             out.push_str(&format!(
-                                "<｜DSML｜parameter name=\"{k}\" string=\"false\">{j}</｜DSML｜parameter>\n"
+                                "<｜DSML｜ parameter name=\"{k}\" string=\"false\">{j}</｜DSML｜ parameter>\n"
                             ));
                         }
                     }
@@ -343,7 +343,7 @@ pub fn render_deepseek_tool_calls(raw: &Value) -> Result<String> {
             }
             Value::String(s) if !s.is_empty() => {
                 out.push_str(&format!(
-                    "<｜DSML｜parameter name=\"input\" string=\"true\">{s}</｜DSML｜parameter>\n"
+                    "<｜DSML｜ parameter name=\"input\" string=\"true\">{s}</｜DSML｜ parameter>\n"
                 ));
             }
             _ => {}
@@ -388,7 +388,7 @@ fn extract_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-/// Parse one DSML block body (everything between `<｜DSML｜function_calls>` and `</｜DSML｜function_calls>`).
+/// Parse one DSML block body (everything between `<｜DSML｜ calls>` and `</｜DSML｜ calls>`).
 fn parse_dsml_block(body: &str) -> Vec<ToolCall> {
     let mut calls = Vec::new();
     let mut cursor = body;
@@ -748,16 +748,16 @@ mod tests {
     #[test]
     fn parse_deepseek_dsml_typed_and_multiple_calls() {
         let raw = "Let me check that.\n\
-            <｜DSML｜function_calls>\n\
-            <｜DSML｜invoke name=\"get_weather\">\n\
-            <｜DSML｜parameter name=\"city\" string=\"true\">San Francisco</｜DSML｜parameter>\n\
-            <｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>\n\
-            <｜DSML｜parameter name=\"units\" string=\"false\">{\"temp\":\"c\"}</｜DSML｜parameter>\n\
-            </｜DSML｜invoke>\n\
-            <｜DSML｜invoke name=\"get_time\">\n\
-            <｜DSML｜parameter name=\"tz\" string=\"true\">UTC</｜DSML｜parameter>\n\
-            </｜DSML｜invoke>\n\
-            </｜DSML｜function_calls>";
+            <｜DSML｜ calls>\n\
+            <｜DSML｜ invoke name=\"get_weather\">\n\
+            <｜DSML｜ parameter name=\"city\" string=\"true\">San Francisco</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"units\" string=\"false\">{\"temp\":\"c\"}</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            <｜DSML｜ invoke name=\"get_time\">\n\
+            <｜DSML｜ parameter name=\"tz\" string=\"true\">UTC</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            </｜DSML｜ calls>";
 
         let parsed = parse_tool_calls(ChatTemplateFormat::DeepSeekV41, raw);
         assert_eq!(parsed.content, "Let me check that.\n");
@@ -785,11 +785,11 @@ mod tests {
 
     #[test]
     fn streaming_parser_matches_batch_across_char_boundaries() {
-        let raw = "Thinking done. <｜DSML｜function_calls>\n\
-            <｜DSML｜invoke name=\"get_weather\">\n\
-            <｜DSML｜parameter name=\"city\" string=\"true\">Beijing</｜DSML｜parameter>\n\
-            </｜DSML｜invoke>\n\
-            </｜DSML｜function_calls> Tail.";
+        let raw = "Thinking done. <｜DSML｜ calls>\n\
+            <｜DSML｜ invoke name=\"get_weather\">\n\
+            <｜DSML｜ parameter name=\"city\" string=\"true\">Beijing</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            </｜DSML｜ calls> Tail.";
 
         let mut parser = ToolCallStreamParser::new(ChatTemplateFormat::DeepSeekV41);
         let mut content = String::new();
