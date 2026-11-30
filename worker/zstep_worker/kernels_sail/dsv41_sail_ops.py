@@ -1630,7 +1630,7 @@ def dsv41_moe_tp8_forward(
             eff_tiles = min(upper_tiles, int(num_valid_tiles_buf[0].item()))
         else:
             eff_tiles = upper_tiles
-        chunk_t = 64
+        chunk_t = 128 if (is_exact and eff_bm <= 64 and rows >= 1024) else 64
         w13_rows = 2 * inter_per_rank
         need_a = chunk_t * eff_bm * hidden_dim
         need_gu = chunk_t * eff_bm * w13_rows

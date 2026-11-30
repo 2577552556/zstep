@@ -67,7 +67,7 @@ def get_sail_ops_extension():
     global _SAIL_EXT
     if _SAIL_EXT is None:
         _SAIL_EXT = load_inline(
-            name="zstep_sail_ops_v12_ext",
+            name="zstep_sail_ops_v14_ext",
             cpp_sources=[_CPP_SOURCE],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
