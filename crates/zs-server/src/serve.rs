@@ -34,7 +34,8 @@ use zs_scheduler::{
 };
 use zs_tokenizer::{
     ChatMessage, ChatTemplateFormat, ChatTemplateOptions, FinishReason as TokenizerFinishReason,
-    StreamDecoder, ThinkingMode, Tokenizer, TokenizerError,
+    ResolvedToolChoice, StreamDecoder, StreamToolEvent, ThinkingMode, Tokenizer, TokenizerError,
+    ToolCallStreamParser, ToolChoice, ToolDefinition, parse_tool_calls, validate_tools_and_choice,
 };
 use zs_wire::{MAX_DECODE_GRAPH_SEQS, ShmGeometry};
 
@@ -364,9 +365,11 @@ struct ChatRequest {
     #[serde(default)]
     ignore_eos: Option<bool>,
     #[serde(default)]
-    tools: Option<Value>,
+    tools: Option<Vec<ToolDefinition>>,
     #[serde(default)]
-    tool_choice: Option<Value>,
+    tool_choice: Option<ToolChoice>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
     #[serde(default)]
     response_format: Option<Value>,
     #[serde(default)]
@@ -429,14 +432,6 @@ fn reject_unsupported(request: &ChatRequest) -> Option<Response> {
             "invalid_request_error",
             "invalid_parameter",
             &format!("n={n} is not supported"),
-        ));
-    }
-    if request.tools.is_some() || request.tool_choice.is_some() {
-        return Some(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "invalid_parameter",
-            "tool calling is not supported",
         ));
     }
     if request.response_format.is_some() {
@@ -717,6 +712,7 @@ struct StreamState {
     enable_logprobs: bool,
     top_logprobs_requested: bool,
     buffered_logprobs: Vec<Value>,
+    tool_parser: Option<ToolCallStreamParser>,
     sent_role: bool,
     sent_done: bool,
 }
@@ -863,10 +859,30 @@ async fn chat_completions(
             );
         }
     };
+    let _ = request.parallel_tool_calls;
+    let resolved_tool_choice =
+        match validate_tools_and_choice(request.tools.as_deref(), request.tool_choice.as_ref()) {
+            Ok(choice) => choice,
+            Err(error) => {
+                return with_request_id(
+                    error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_parameter",
+                        &error.to_string(),
+                    ),
+                    &request_id,
+                );
+            }
+        };
+    let tool_calling_active = !matches!(resolved_tool_choice, ResolvedToolChoice::None);
+    let template_format = state.template_format();
     let options = ChatTemplateOptions {
-        format: state.template_format(),
+        format: template_format,
         thinking_mode,
         reasoning_effort: request.reasoning_effort.clone(),
+        tools: request.tools.clone(),
+        tool_choice: request.tool_choice.clone(),
         ..ChatTemplateOptions::default()
     };
     let encoded = match state.tokenizer.encode_chat(&request.messages, &options) {
@@ -1009,6 +1025,7 @@ async fn chat_completions(
             enable_logprobs: request.logprobs.unwrap_or(false),
             top_logprobs_requested: request.top_logprobs.is_some(),
             buffered_logprobs: Vec::new(),
+            tool_parser: tool_calling_active.then(|| ToolCallStreamParser::new(template_format)),
             sent_role: false,
             sent_done: false,
         };
@@ -1044,12 +1061,45 @@ async fn chat_completions(
                         ));
                     }
                     if !delta.text.is_empty() {
-                        let logprobs_chunk = if s.enable_logprobs {
-                            Some(json!({
-                                "content": std::mem::take(&mut s.buffered_logprobs),
-                            }))
+                        if let Some(parser) = s.tool_parser.as_mut() {
+                            let events = parser.push(&delta.text);
+                            emit_stream_tool_events(&mut s, events, &mut payloads);
                         } else {
-                            None
+                            let logprobs_chunk = if s.enable_logprobs {
+                                Some(json!({
+                                    "content": std::mem::take(&mut s.buffered_logprobs),
+                                }))
+                            } else {
+                                None
+                            };
+                            payloads.push(format!(
+                                "data: {}\n\n",
+                                chunk_json(
+                                    &s.req_id,
+                                    &s.model,
+                                    s.created,
+                                    json!({"content": delta.text}),
+                                    None,
+                                    logprobs_chunk,
+                                )
+                            ));
+                        }
+                    }
+                    if delta.finished == Some(TokenizerFinishReason::StopString) {
+                        s.guard.disarm();
+                        s.handle.complete_stop(s.loop_id);
+                        if let Some(parser) = s.tool_parser.as_mut() {
+                            let flushed = parser.finish();
+                            emit_stream_tool_events(&mut s, flushed, &mut payloads);
+                        }
+                        let stop_reason = if s
+                            .tool_parser
+                            .as_ref()
+                            .is_some_and(|p| p.emitted_tool_calls() > 0)
+                        {
+                            "tool_calls"
+                        } else {
+                            "stop"
                         };
                         payloads.push(format!(
                             "data: {}\n\n",
@@ -1057,23 +1107,8 @@ async fn chat_completions(
                                 &s.req_id,
                                 &s.model,
                                 s.created,
-                                json!({"content": delta.text}),
-                                None,
-                                logprobs_chunk,
-                            )
-                        ));
-                    }
-                    if delta.finished == Some(TokenizerFinishReason::StopString) {
-                        s.guard.disarm();
-                        s.handle.complete_stop(s.loop_id);
-                        payloads.push(format!(
-                            "data: {}\n\n",
-                            chunk_json(
-                                &s.req_id,
-                                &s.model,
-                                s.created,
                                 json!({}),
-                                Some("stop"),
+                                Some(stop_reason),
                                 None
                             )
                         ));
@@ -1111,7 +1146,15 @@ async fn chat_completions(
                         ));
                     }
                     let tail = s.decoder.finish(finish_reason_to_tokenizer(reason));
-                    if !tail.text.is_empty() {
+                    if let Some(parser) = s.tool_parser.as_mut() {
+                        let mut events = if tail.text.is_empty() {
+                            Vec::new()
+                        } else {
+                            parser.push(&tail.text)
+                        };
+                        events.extend(parser.finish());
+                        emit_stream_tool_events(&mut s, events, &mut payloads);
+                    } else if !tail.text.is_empty() {
                         let logprobs_chunk = if s.enable_logprobs {
                             Some(json!({
                                 "content": std::mem::take(&mut s.buffered_logprobs),
@@ -1131,10 +1174,19 @@ async fn chat_completions(
                             )
                         ));
                     }
-                    let final_reason = if tail.finished == Some(TokenizerFinishReason::StopString) {
+                    let base_reason = if tail.finished == Some(TokenizerFinishReason::StopString) {
                         "stop"
                     } else {
                         finish_reason_text(reason)
+                    };
+                    let final_reason = if base_reason != "length"
+                        && s.tool_parser
+                            .as_ref()
+                            .is_some_and(|p| p.emitted_tool_calls() > 0)
+                    {
+                        "tool_calls"
+                    } else {
+                        base_reason
                     };
                     payloads.push(format!(
                         "data: {}\n\n",
@@ -1288,6 +1340,28 @@ async fn chat_completions(
     } else {
         None
     };
+    let message_payload = if tool_calling_active {
+        let parsed = parse_tool_calls(template_format, &text);
+        if parsed.tool_calls.is_empty() {
+            json!({"role": "assistant", "content": text})
+        } else {
+            if finish_reason_str != "length" {
+                finish_reason_str = "tool_calls";
+            }
+            let content_val = if parsed.content.trim().is_empty() {
+                Value::Null
+            } else {
+                Value::String(parsed.content)
+            };
+            json!({
+                "role": "assistant",
+                "content": content_val,
+                "tool_calls": parsed.tool_calls,
+            })
+        }
+    } else {
+        json!({"role": "assistant", "content": text})
+    };
     let body = json!({
         "id": request_id,
         "object": "chat.completion",
@@ -1295,7 +1369,7 @@ async fn chat_completions(
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": text},
+            "message": message_payload,
             "logprobs": logprobs_payload,
             "finish_reason": finish_reason_str,
         }],
@@ -1306,6 +1380,63 @@ async fn chat_completions(
         },
     });
     with_request_id(Json(body).into_response(), &request_id)
+}
+
+fn emit_stream_tool_events(
+    s: &mut StreamState,
+    events: Vec<StreamToolEvent>,
+    payloads: &mut Vec<String>,
+) {
+    for ev in events {
+        match ev {
+            StreamToolEvent::Content(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                let logprobs_chunk = if s.enable_logprobs {
+                    Some(json!({
+                        "content": std::mem::take(&mut s.buffered_logprobs),
+                    }))
+                } else {
+                    None
+                };
+                payloads.push(format!(
+                    "data: {}\n\n",
+                    chunk_json(
+                        &s.req_id,
+                        &s.model,
+                        s.created,
+                        json!({"content": text}),
+                        None,
+                        logprobs_chunk,
+                    )
+                ));
+            }
+            StreamToolEvent::ToolCall { index, call } => {
+                payloads.push(format!(
+                    "data: {}\n\n",
+                    chunk_json(
+                        &s.req_id,
+                        &s.model,
+                        s.created,
+                        json!({
+                            "tool_calls": [{
+                                "index": index,
+                                "id": call.id,
+                                "type": call.kind,
+                                "function": {
+                                    "name": call.function.name,
+                                    "arguments": call.function.arguments,
+                                }
+                            }]
+                        }),
+                        None,
+                        None,
+                    )
+                ));
+            }
+        }
+    }
 }
 
 fn map_submit_error(error: SubmitError) -> Response {

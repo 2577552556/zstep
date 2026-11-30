@@ -15,11 +15,17 @@ use serde::{Deserialize, Serialize};
 
 pub mod chat;
 pub mod stream;
+pub mod tools;
 
 pub use chat::{
     ChatMessage, ChatTemplateFormat, ChatTemplateOptions, MessageContent, ThinkingMode,
 };
 pub use stream::{FinishReason, StreamDecoder, StreamDelta};
+pub use tools::{
+    FunctionDefinition, NamedFunctionChoice, NamedToolChoice, ParsedToolOutput, ResolvedToolChoice,
+    StreamToolEvent, ToolCall, ToolCallFunction, ToolCallStreamParser, ToolChoice, ToolDefinition,
+    parse_tool_calls, validate_tools_and_choice,
+};
 
 /// Errors surfaced by the tokenizer layer. The HTTP layer maps
 /// [`TokenizerError::ContextLengthExceeded`] to `400 context_length_exceeded` and
