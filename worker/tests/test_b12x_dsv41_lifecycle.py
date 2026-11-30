@@ -459,3 +459,15 @@ def test_attach_decode_ar_and_close_restores_wo_proj() -> None:
         assert not hasattr(attn, "_zstep_orig_o_proj")
     finally:
         _MHC_STATE_BY_DEV.pop(dev_idx, None)
+
+
+def test_dsa_indexer_pure_prefill_routes_candidate_mqa() -> None:
+    """Guard against pure-prefill candidate-masked layers bypassing candidate_mqa."""
+    import inspect
+    from zstep_worker.kernels_sm120.b12x_dsv41 import install_sm120_dsa_indexer_patches
+
+    src = inspect.getsource(install_sm120_dsa_indexer_patches)
+    assert "_zstep_sm120_candidate_mqa_patched" in src
+    assert "sai.sparse_attn_indexer(" in src
+    assert "attn_metadata_narrowed.num_decodes <= 0" in src
+    assert "not self.candidate_write" in src

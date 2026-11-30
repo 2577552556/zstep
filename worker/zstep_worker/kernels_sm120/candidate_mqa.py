@@ -233,25 +233,45 @@ void candidate_fp8_mqa_logits(
   const int32_t k_total = static_cast<int32_t>(k.size(0));
   const int32_t num_cand_blocks = static_cast<int32_t>(cand_blocks.size(1));
   if (num_rows <= 0 || num_cand_blocks <= 0) return;
-  constexpr int BLOCKS_PER_CTA = 64;
-  const int num_tiles = (num_cand_blocks + BLOCKS_PER_CTA - 1) / BLOCKS_PER_CTA;
-  dim3 grid(num_rows, num_tiles);
   dim3 block(128);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
-  candidate_fp8_mqa_logits_kernel<BLOCKS_PER_CTA><<<grid, block, 0, stream>>>(
-      reinterpret_cast<const uint8_t*>(q.data_ptr()),
-      reinterpret_cast<const uint8_t*>(k.data_ptr()),
-      k_scale.data_ptr<float>(),
-      w.data_ptr<float>(),
-      cand_blocks.data_ptr<int32_t>(),
-      ks.data_ptr<int32_t>(),
-      ke.data_ptr<int32_t>(),
-      out_logits.data_ptr<float>(),
-      num_rows,
-      k_total,
-      num_cand_blocks,
-      cand_blocks.stride(0),
-      out_logits.stride(0));
+  if (num_rows >= 64) {
+    constexpr int BLOCKS_PER_CTA = 256;
+    const int num_tiles = (num_cand_blocks + BLOCKS_PER_CTA - 1) / BLOCKS_PER_CTA;
+    dim3 grid(num_rows, num_tiles);
+    candidate_fp8_mqa_logits_kernel<BLOCKS_PER_CTA><<<grid, block, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(q.data_ptr()),
+        reinterpret_cast<const uint8_t*>(k.data_ptr()),
+        k_scale.data_ptr<float>(),
+        w.data_ptr<float>(),
+        cand_blocks.data_ptr<int32_t>(),
+        ks.data_ptr<int32_t>(),
+        ke.data_ptr<int32_t>(),
+        out_logits.data_ptr<float>(),
+        num_rows,
+        k_total,
+        num_cand_blocks,
+        cand_blocks.stride(0),
+        out_logits.stride(0));
+  } else {
+    constexpr int BLOCKS_PER_CTA = 64;
+    const int num_tiles = (num_cand_blocks + BLOCKS_PER_CTA - 1) / BLOCKS_PER_CTA;
+    dim3 grid(num_rows, num_tiles);
+    candidate_fp8_mqa_logits_kernel<BLOCKS_PER_CTA><<<grid, block, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(q.data_ptr()),
+        reinterpret_cast<const uint8_t*>(k.data_ptr()),
+        k_scale.data_ptr<float>(),
+        w.data_ptr<float>(),
+        cand_blocks.data_ptr<int32_t>(),
+        ks.data_ptr<int32_t>(),
+        ke.data_ptr<int32_t>(),
+        out_logits.data_ptr<float>(),
+        num_rows,
+        k_total,
+        num_cand_blocks,
+        cand_blocks.stride(0),
+        out_logits.stride(0));
+  }
 }
 
 void remap_candidate_topk(
@@ -307,7 +327,7 @@ def get_sm120_candidate_mqa_extension() -> Any | None:
 
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
     _EXT = load_inline(
-        name="zstep_sm120_candidate_mqa_v1",
+        name="zstep_sm120_candidate_mqa_v2",
         cpp_sources="",
         cuda_sources=_CUDA_SRC,
         extra_cuda_cflags=["-O3", "-gencode=arch=compute_120a,code=sm_120a"],

@@ -163,7 +163,9 @@ class DeepSeekV41DSparkDrafter:
         self._ext = get_host_mapped_allreduce_extension()
         self.draft_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.ctx_store_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.ctx_store_long_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.post_verify_draft_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.post_verify_long_draft_graphs: dict[int, torch.cuda.CUDAGraph] = {}
 
     def _run_draft_forward_and_markov(self, b: int) -> None:
         runner = self.runner
@@ -237,8 +239,15 @@ class DeepSeekV41DSparkDrafter:
             stream_handle,
         )
 
-    def has_fused_post_verify_graph(self, v_bucket: int) -> bool:
-        return v_bucket in self.post_verify_draft_graphs
+    def has_fused_post_verify_graph(
+        self, v_bucket: int, *, is_long: bool = False
+    ) -> bool:
+        graphs = (
+            self.post_verify_long_draft_graphs
+            if is_long
+            else self.post_verify_draft_graphs
+        )
+        return v_bucket in graphs
 
     def build_fused_seq_results(
         self,
@@ -338,7 +347,7 @@ class DeepSeekV41DSparkDrafter:
                         num_reqs=b,
                         num_tokens=rows,
                         max_query_len=k,
-                        max_seq_len=runner.decode_graph_max_seq_len,
+                        max_seq_len=runner.max_model_len,
                         qsl_gpu=self.draft_qsl_gpu[: b + 1],
                         qsl_cpu=self.draft_qsl_cpu[: b + 1],
                         seq_lens_gpu=self.draft_seq_lens_gpu[:b],
@@ -365,7 +374,7 @@ class DeepSeekV41DSparkDrafter:
                     num_reqs=b,
                     num_tokens=rows,
                     max_query_len=k,
-                    max_seq_len=runner.decode_graph_max_seq_len,
+                    max_seq_len=runner.max_model_len,
                     qsl_gpu=self.draft_qsl_gpu[: b + 1],
                     qsl_cpu=self.draft_qsl_cpu[: b + 1],
                     seq_lens_gpu=self.draft_seq_lens_gpu[:b],
@@ -390,7 +399,7 @@ class DeepSeekV41DSparkDrafter:
                         num_reqs=b,
                         num_tokens=rows,
                         max_query_len=k,
-                        max_seq_len=runner.decode_graph_max_seq_len,
+                        max_seq_len=runner.max_model_len,
                         qsl_gpu=self.draft_qsl_gpu[: b + 1],
                         qsl_cpu=self.draft_qsl_cpu[: b + 1],
                         seq_lens_gpu=self.draft_seq_lens_gpu[:b],
@@ -408,21 +417,52 @@ class DeepSeekV41DSparkDrafter:
             self.draft_graphs[b] = g
 
         # Capture fused combine_hidden_states + precompute_and_store_context_kv graphs
-        # for each verify graph bucket (slot_mapping == -1 skips rejected/padded rows).
+        # and fused post-verify draft graphs for both short (`<= decode_graph_max_seq_len`)
+        # and long (`<= max_model_len`) verify graph sets.
         width = k + 1
-        for v_bucket, raw_aux in getattr(runner, "verify_graph_aux", {}).items():
-            if raw_aux is None:
-                continue
-            v_rows = v_bucket * width
-            if v_rows > self.ctx_slot_mapping_gpu.shape[0]:
-                continue
-            runner.positions_gpu[:v_rows].copy_(
-                torch.arange(v_rows, dtype=torch.int64, device=runner.device) % width
-            )
-            self.ctx_slot_mapping_gpu[:v_rows].fill_(-1)
-            slot_view = self.ctx_slot_mapping_gpu[:v_rows]
-            with torch.cuda.stream(capture_stream):
-                for _ in range(2):
+        aux_variants = (
+            (
+                getattr(runner, "verify_graph_aux", {}),
+                self.ctx_store_graphs,
+                self.post_verify_draft_graphs,
+                runner.decode_graph_max_seq_len,
+            ),
+            (
+                getattr(runner, "long_verify_graph_aux", {}),
+                self.ctx_store_long_graphs,
+                self.post_verify_long_draft_graphs,
+                runner.max_model_len,
+            ),
+        )
+        for aux_map, ctx_dst, post_dst, cap_max_seq in aux_variants:
+            for v_bucket, raw_aux in aux_map.items():
+                if raw_aux is None:
+                    continue
+                v_rows = v_bucket * width
+                if v_rows > self.ctx_slot_mapping_gpu.shape[0]:
+                    continue
+                runner.positions_gpu[:v_rows].copy_(
+                    torch.arange(v_rows, dtype=torch.int64, device=runner.device)
+                    % width
+                )
+                self.ctx_slot_mapping_gpu[:v_rows].fill_(-1)
+                slot_view = self.ctx_slot_mapping_gpu[:v_rows]
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(2):
+                        main_x = self.model.combine_hidden_states(
+                            torch.cat(raw_aux, dim=-1)
+                        )
+                        self.model.precompute_and_store_context_kv(
+                            main_x,
+                            runner.positions_gpu[:v_rows],
+                            [slot_view] * self.num_draft_layers,
+                        )
+                capture_stream.synchronize()
+                dist.barrier(
+                    group=getattr(runner, "tp_cpu_group", runner.exchange_group)
+                )
+                ctx_g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(ctx_g, pool=graph_pool, stream=capture_stream):
                     main_x = self.model.combine_hidden_states(
                         torch.cat(raw_aux, dim=-1)
                     )
@@ -431,142 +471,93 @@ class DeepSeekV41DSparkDrafter:
                         runner.positions_gpu[:v_rows],
                         [slot_view] * self.num_draft_layers,
                     )
-            capture_stream.synchronize()
-            dist.barrier(group=getattr(runner, "tp_cpu_group", runner.exchange_group))
-            ctx_g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(ctx_g, pool=graph_pool, stream=capture_stream):
-                main_x = self.model.combine_hidden_states(torch.cat(raw_aux, dim=-1))
-                self.model.precompute_and_store_context_kv(
-                    main_x,
-                    runner.positions_gpu[:v_rows],
-                    [slot_view] * self.num_draft_layers,
-                )
-            capture_stream.synchronize()
-            dist.barrier(group=getattr(runner, "tp_cpu_group", runner.exchange_group))
-            self.ctx_store_graphs[v_bucket] = ctx_g
-
-        # Capture fused post-verify GPU pipeline (`dspark_verify_prep_kernel` ->
-        # `combine_hidden_states + precompute_and_store_context_kv` -> noncausal DSpark
-        # draft + Markov + confidence_head). Queued immediately after `verify_graphs[b]`
-        # on the same CUDA stream without any host synchronization or workspace aliasing.
-        if (
-            runner.pp_size == 1
-            and runner.runtime_config.enable_fused_spec_graph
-            and not runner.runtime_config.disable_verify_graphs
-        ):
-            fused_buckets = [
-                b for b in runner.verify_buckets if b in self.draft_buckets
-            ]
-            for b in fused_buckets:
-                raw_aux = getattr(runner, "verify_graph_aux", {}).get(b)
-                if raw_aux is None:
-                    continue
-                v_rows = b * width
-                d_rows = b * k
-                d_sl_cpu = torch.full((b,), k, dtype=torch.int32)
-                runner.mla_bt_gpu.zero_()
-                runner.swa_bt_gpu.zero_()
-                runner.comp_bt_gpu.fill_(runner.dummy_comp_block)
-                runner.token_ids_gpu[:v_rows].zero_()
-                runner.positions_gpu[:v_rows].copy_(
-                    torch.arange(v_rows, dtype=torch.int64, device=runner.device)
-                    % width
-                )
-                runner.slot_mapping_gpu[:v_rows].fill_(-1)
-                if getattr(runner, "_swa_pool", None) is not None:
-                    runner.swa_slot_mapping_gpu[:v_rows].fill_(-1)
-                self.spec_seq_meta_gpu[:b].zero_()
-                self.ctx_slot_mapping_gpu[:v_rows].fill_(-1)
-                self.draft_tokens_gpu[:d_rows].fill_(self.noise_token_id)
-                self.draft_tokens_gpu[0:d_rows:k].zero_()
-                self.draft_positions_gpu[:d_rows].copy_(
-                    torch.arange(d_rows, dtype=torch.int64, device=runner.device) % k
-                )
-                self.draft_slot_mapping_gpu[:d_rows].fill_(-1)
-                self.draft_seq_lens_gpu[:b].fill_(k)
-
-                with torch.cuda.stream(capture_stream):
-                    for w_idx in range(2):
-                        self.launch_gpu_verify_and_prep(b, width)
-                        mx_w = self.model.combine_hidden_states(
-                            torch.cat(raw_aux, dim=-1)
-                        )
-                        self.model.precompute_and_store_context_kv(
-                            mx_w,
-                            runner.positions_gpu[:v_rows],
-                            [self.ctx_slot_mapping_gpu[:v_rows]]
-                            * self.num_draft_layers,
-                        )
-                        d_meta = runner._build_step_attn_metadata(
-                            num_reqs=b,
-                            num_tokens=d_rows,
-                            max_query_len=k,
-                            max_seq_len=runner.decode_graph_max_seq_len,
-                            qsl_gpu=self.draft_qsl_gpu[: b + 1],
-                            qsl_cpu=self.draft_qsl_cpu[: b + 1],
-                            seq_lens_gpu=self.draft_seq_lens_gpu[:b],
-                            seq_lens_cpu=d_sl_cpu,
-                            positions_gpu=self.draft_positions_gpu[:d_rows],
-                            slot_mapping_gpu=self.draft_slot_mapping_gpu[:d_rows],
-                            is_prefilling_cpu=runner.decode_is_prefilling_cpu[:b],
-                            for_capture=(w_idx == 0),
-                            causal=False,
-                            only_layer_names=self.layer_names,
-                        )
-                        with set_forward_context(
-                            d_meta,
-                            runner.vllm_config,
-                            num_tokens=d_rows,
-                            cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                        ):
-                            self._run_draft_forward_and_markov(b)
                 capture_stream.synchronize()
-                dist.barrier(group=runner.exchange_group)
+                dist.barrier(
+                    group=getattr(runner, "tp_cpu_group", runner.exchange_group)
+                )
+                ctx_dst[v_bucket] = ctx_g
 
-                with torch.cuda.stream(capture_stream):
-                    d_meta_cap = runner._build_step_attn_metadata(
-                        num_reqs=b,
-                        num_tokens=d_rows,
-                        max_query_len=k,
-                        max_seq_len=runner.decode_graph_max_seq_len,
-                        qsl_gpu=self.draft_qsl_gpu[: b + 1],
-                        qsl_cpu=self.draft_qsl_cpu[: b + 1],
-                        seq_lens_gpu=self.draft_seq_lens_gpu[:b],
-                        seq_lens_cpu=d_sl_cpu,
-                        positions_gpu=self.draft_positions_gpu[:d_rows],
-                        slot_mapping_gpu=self.draft_slot_mapping_gpu[:d_rows],
-                        is_prefilling_cpu=runner.decode_is_prefilling_cpu[:b],
-                        for_capture=True,
-                        causal=False,
-                        only_layer_names=self.layer_names,
+            if (
+                runner.pp_size == 1
+                and runner.runtime_config.enable_fused_spec_graph
+                and not runner.runtime_config.disable_verify_graphs
+            ):
+                fused_buckets = [
+                    b for b in runner.verify_buckets if b in self.draft_buckets
+                ]
+                for b in fused_buckets:
+                    raw_aux = aux_map.get(b)
+                    if raw_aux is None:
+                        continue
+                    v_rows = b * width
+                    d_rows = b * k
+                    d_sl_cpu = torch.full((b,), k, dtype=torch.int32)
+                    runner.mla_bt_gpu.zero_()
+                    runner.swa_bt_gpu.zero_()
+                    runner.comp_bt_gpu.fill_(runner.dummy_comp_block)
+                    runner.token_ids_gpu[:v_rows].zero_()
+                    runner.positions_gpu[:v_rows].copy_(
+                        torch.arange(v_rows, dtype=torch.int64, device=runner.device)
+                        % width
                     )
-                capture_stream.synchronize()
+                    runner.slot_mapping_gpu[:v_rows].fill_(-1)
+                    if getattr(runner, "_swa_pool", None) is not None:
+                        runner.swa_slot_mapping_gpu[:v_rows].fill_(-1)
+                    self.spec_seq_meta_gpu[:b].zero_()
+                    self.ctx_slot_mapping_gpu[:v_rows].fill_(-1)
+                    self.draft_tokens_gpu[:d_rows].fill_(self.noise_token_id)
+                    self.draft_tokens_gpu[0:d_rows:k].zero_()
+                    self.draft_positions_gpu[:d_rows].copy_(
+                        torch.arange(d_rows, dtype=torch.int64, device=runner.device)
+                        % k
+                    )
+                    self.draft_slot_mapping_gpu[:d_rows].fill_(-1)
+                    self.draft_seq_lens_gpu[:b].fill_(k)
 
-                post_g = torch.cuda.CUDAGraph()
-                with set_forward_context(
-                    d_meta_cap,
-                    runner.vllm_config,
-                    num_tokens=d_rows,
-                    cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                ):
-                    with torch.cuda.graph(
-                        post_g, pool=graph_pool, stream=capture_stream
-                    ):
-                        self.launch_gpu_verify_and_prep(b, width)
-                        mx_c = self.model.combine_hidden_states(
-                            torch.cat(raw_aux, dim=-1)
-                        )
-                        self.model.precompute_and_store_context_kv(
-                            mx_c,
-                            runner.positions_gpu[:v_rows],
-                            [self.ctx_slot_mapping_gpu[:v_rows]]
-                            * self.num_draft_layers,
-                        )
-                        runner._build_step_attn_metadata(
+                    with torch.cuda.stream(capture_stream):
+                        for w_idx in range(2):
+                            self.launch_gpu_verify_and_prep(b, width)
+                            mx_w = self.model.combine_hidden_states(
+                                torch.cat(raw_aux, dim=-1)
+                            )
+                            self.model.precompute_and_store_context_kv(
+                                mx_w,
+                                runner.positions_gpu[:v_rows],
+                                [self.ctx_slot_mapping_gpu[:v_rows]]
+                                * self.num_draft_layers,
+                            )
+                            d_meta = runner._build_step_attn_metadata(
+                                num_reqs=b,
+                                num_tokens=d_rows,
+                                max_query_len=k,
+                                max_seq_len=cap_max_seq,
+                                qsl_gpu=self.draft_qsl_gpu[: b + 1],
+                                qsl_cpu=self.draft_qsl_cpu[: b + 1],
+                                seq_lens_gpu=self.draft_seq_lens_gpu[:b],
+                                seq_lens_cpu=d_sl_cpu,
+                                positions_gpu=self.draft_positions_gpu[:d_rows],
+                                slot_mapping_gpu=self.draft_slot_mapping_gpu[:d_rows],
+                                is_prefilling_cpu=runner.decode_is_prefilling_cpu[:b],
+                                for_capture=(w_idx == 0),
+                                causal=False,
+                                only_layer_names=self.layer_names,
+                            )
+                            with set_forward_context(
+                                d_meta,
+                                runner.vllm_config,
+                                num_tokens=d_rows,
+                                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                            ):
+                                self._run_draft_forward_and_markov(b)
+                    capture_stream.synchronize()
+                    dist.barrier(group=runner.exchange_group)
+
+                    with torch.cuda.stream(capture_stream):
+                        d_meta_cap = runner._build_step_attn_metadata(
                             num_reqs=b,
                             num_tokens=d_rows,
                             max_query_len=k,
-                            max_seq_len=runner.decode_graph_max_seq_len,
+                            max_seq_len=cap_max_seq,
                             qsl_gpu=self.draft_qsl_gpu[: b + 1],
                             qsl_cpu=self.draft_qsl_cpu[: b + 1],
                             seq_lens_gpu=self.draft_seq_lens_gpu[:b],
@@ -574,19 +565,59 @@ class DeepSeekV41DSparkDrafter:
                             positions_gpu=self.draft_positions_gpu[:d_rows],
                             slot_mapping_gpu=self.draft_slot_mapping_gpu[:d_rows],
                             is_prefilling_cpu=runner.decode_is_prefilling_cpu[:b],
-                            for_capture=False,
+                            for_capture=True,
                             causal=False,
                             only_layer_names=self.layer_names,
                         )
-                        self._run_draft_forward_and_markov(b)
-                capture_stream.synchronize()
-                dist.barrier(group=runner.exchange_group)
-                self.post_verify_draft_graphs[b] = post_g
+                    capture_stream.synchronize()
+
+                    post_g = torch.cuda.CUDAGraph()
+                    with set_forward_context(
+                        d_meta_cap,
+                        runner.vllm_config,
+                        num_tokens=d_rows,
+                        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                    ):
+                        with torch.cuda.graph(
+                            post_g, pool=graph_pool, stream=capture_stream
+                        ):
+                            self.launch_gpu_verify_and_prep(b, width)
+                            mx_c = self.model.combine_hidden_states(
+                                torch.cat(raw_aux, dim=-1)
+                            )
+                            self.model.precompute_and_store_context_kv(
+                                mx_c,
+                                runner.positions_gpu[:v_rows],
+                                [self.ctx_slot_mapping_gpu[:v_rows]]
+                                * self.num_draft_layers,
+                            )
+                            runner._build_step_attn_metadata(
+                                num_reqs=b,
+                                num_tokens=d_rows,
+                                max_query_len=k,
+                                max_seq_len=cap_max_seq,
+                                qsl_gpu=self.draft_qsl_gpu[: b + 1],
+                                qsl_cpu=self.draft_qsl_cpu[: b + 1],
+                                seq_lens_gpu=self.draft_seq_lens_gpu[:b],
+                                seq_lens_cpu=d_sl_cpu,
+                                positions_gpu=self.draft_positions_gpu[:d_rows],
+                                slot_mapping_gpu=self.draft_slot_mapping_gpu[:d_rows],
+                                is_prefilling_cpu=runner.decode_is_prefilling_cpu[:b],
+                                for_capture=False,
+                                causal=False,
+                                only_layer_names=self.layer_names,
+                            )
+                            self._run_draft_forward_and_markov(b)
+                    capture_stream.synchronize()
+                    dist.barrier(group=runner.exchange_group)
+                    post_dst[b] = post_g
 
     def close(self) -> None:
         self.draft_graphs.clear()
         self.ctx_store_graphs.clear()
+        self.ctx_store_long_graphs.clear()
         self.post_verify_draft_graphs.clear()
+        self.post_verify_long_draft_graphs.clear()
 
     def _store_contexts_batched(
         self,
@@ -702,7 +733,7 @@ class DeepSeekV41DSparkDrafter:
             else 0
         )
         use_graph = (
-            bucket in self.draft_graphs and max_s_len <= runner.decode_graph_max_seq_len
+            bucket in self.draft_graphs and max_s_len <= runner.max_model_len
         )
         eff_b = bucket if use_graph else n
         rows = eff_b * k
@@ -865,11 +896,16 @@ class DeepSeekV41DSparkDrafter:
     ) -> dict[int, list[int]]:
         max_ctx = min(self.runner.max_model_len, page_table.shape[1] * 128)
         ctx_v_bucket = getattr(self.runner, "_last_verify_graph_bucket", None)
+        ctx_graphs = (
+            getattr(self, "ctx_store_long_graphs", {})
+            if getattr(self.runner, "_last_verify_graph_is_long", False)
+            else getattr(self, "ctx_store_graphs", {})
+        )
         if ctx_prestored:
             pass
         elif (
             ctx_v_bucket is not None
-            and ctx_v_bucket in self.ctx_store_graphs
+            and ctx_v_bucket in ctx_graphs
             and len(verified) == len(query_start_loc) - 1
         ):
             v_rows = ctx_v_bucket * (self.num_draft_tokens + 1)
@@ -893,7 +929,7 @@ class DeepSeekV41DSparkDrafter:
                 self.ctx_slot_mapping_gpu[:v_rows].copy_(
                     self.ctx_slot_mapping_cpu[:v_rows], non_blocking=True
                 )
-                self.ctx_store_graphs[ctx_v_bucket].replay()
+                ctx_graphs[ctx_v_bucket].replay()
         else:
             total_aux_rows = int(aux_hidden_states[0].shape[0])
             if total_aux_rows <= 8192:

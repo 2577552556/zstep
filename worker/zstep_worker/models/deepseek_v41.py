@@ -512,11 +512,14 @@ class DeepSeekV41StepRunner:
         self._pw_live_lookback: torch.Tensor | None = None
         self._pw_live_num_tokens: int = 0
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.long_verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._gpu_bt_cache_key: tuple[Any, ...] | None = None
         self._gpu_bt_raw_pt: np.ndarray | None = None
         self.verify_graph_aux: dict[int, list[torch.Tensor] | None] = {}
+        self.long_verify_graph_aux: dict[int, list[torch.Tensor] | None] = {}
         self.dspark_drafter: Any | None = None
         self._last_verify_bt_sig: tuple[int, tuple[int, ...]] | None = None
+        self._last_verify_graph_is_long: bool = False
         self.dram_kv_tier: HostDramKvTier | None = None
         self.vmm_peer_arena: VmmAllocationHandle | None = None
         self._builder_groups: list[_AttnBuilderGroup] = []
@@ -850,7 +853,7 @@ class DeepSeekV41StepRunner:
             pxb_max_elements=(
                 min(ar_max_tokens, 8192)
                 if self.pp_size > 1
-                else (2048 if self.max_step_tokens > 4096 else min(ar_max_tokens, 4096))
+                else min(ar_max_tokens, 4096)
             )
             * 5120,
             enable_pxb_bfp=self.runtime_config.shm_pxb_bfp_mode,
@@ -2278,7 +2281,13 @@ class DeepSeekV41StepRunner:
         self._h2d_done_event.record(main_s)
 
         input_ids_full = self.token_ids_gpu[:total_tokens]
-        hidden_full = dsv4_core.embed_input_ids(input_ids_full)
+        # Embed per microbatch (<=4096 tokens each) so VocabParallelEmbedding's
+        # AllReduce stays on fast PXB SHM instead of falling back to NCCL at 8192 tokens,
+        # and avoid allocating + copying a full [total_tokens, hidden] intermediate.
+        xs = [
+            dsv4_core.embed_input_ids(input_ids_full[:mid]).contiguous(),
+            dsv4_core.embed_input_ids(input_ids_full[mid:]).contiguous(),
+        ]
         if dsv4_core.use_mega_moe:
             input_ids_full = input_ids_full.to(torch.int64)
 
@@ -2304,8 +2313,6 @@ class DeepSeekV41StepRunner:
                 engram_hashes, dp_shared_memory=dsv4_core.engram_dp_shared_memory
             )
 
-        xs = [hidden_full[:mid].contiguous(), hidden_full[mid:].contiguous()]
-        del hidden_full
         poss = [positions_full[:mid], positions_full[mid:]]
         ids_u = [input_ids_full[:mid], input_ids_full[mid:]]
         if dsv4_core.use_mega_moe:
@@ -3254,11 +3261,16 @@ class DeepSeekV41StepRunner:
                 if self.b12x_summary.mega_gate_layers > 0
                 else "mega_gate=off"
             )
+            long_parts: list[str] = []
+            if self.long_decode_graphs:
+                long_parts.append(f"long_cg={len(self.long_decode_graphs)}@{self.max_model_len}")
+            if self.long_verify_graphs:
+                long_parts.append(f"long_vg={len(self.long_verify_graphs)}@{self.max_model_len}")
             dsa_info = (
                 (
                     f"dsa_decode=on(cg_max_seq={self.decode_graph_max_seq_len},"
-                    f"long_cg={len(self.long_decode_graphs)}@{self.max_model_len})"
-                    if self.long_decode_graphs
+                    f"{','.join(long_parts)})"
+                    if long_parts
                     else f"dsa_decode=on(cg_max_seq={self.decode_graph_max_seq_len})"
                 )
                 if self.b12x_summary.dsa_decode_enabled
@@ -3461,7 +3473,20 @@ class DeepSeekV41StepRunner:
             self.swa_slot_mapping_gpu.fill_(-1)
         self.seq_lens_gpu.zero_()
 
-        for bucket in self.verify_buckets:
+        verify_schedule: list[tuple[int, int, bool]] = [
+            (bucket, self.decode_graph_max_seq_len, False)
+            for bucket in self.verify_buckets
+        ]
+        if (
+            self.b12x_summary.dsa_decode_enabled
+            and self.max_model_len > self.decode_graph_max_seq_len
+        ):
+            verify_schedule.extend(
+                (bucket, self.max_model_len, True)
+                for bucket in self.verify_buckets
+            )
+
+        for bucket, cap_max_seq, is_long in verify_schedule:
             rows = bucket * width
             sl_cpu = torch.full((bucket,), width, dtype=torch.int32)
             self.token_ids_gpu[:rows].zero_()
@@ -3479,7 +3504,7 @@ class DeepSeekV41StepRunner:
                         num_reqs=bucket,
                         num_tokens=rows,
                         max_query_len=width,
-                        max_seq_len=self.decode_graph_max_seq_len,
+                        max_seq_len=cap_max_seq,
                         qsl_gpu=self.verify_qsl_gpu[: bucket + 1],
                         qsl_cpu=self.verify_qsl_cpu[: bucket + 1],
                         seq_lens_gpu=self.seq_lens_gpu[:bucket],
@@ -3540,7 +3565,7 @@ class DeepSeekV41StepRunner:
                     num_reqs=bucket,
                     num_tokens=rows,
                     max_query_len=width,
-                    max_seq_len=self.decode_graph_max_seq_len,
+                    max_seq_len=cap_max_seq,
                     qsl_gpu=self.verify_qsl_gpu[: bucket + 1],
                     qsl_cpu=self.verify_qsl_cpu[: bucket + 1],
                     seq_lens_gpu=self.seq_lens_gpu[:bucket],
@@ -3565,7 +3590,7 @@ class DeepSeekV41StepRunner:
                         num_reqs=bucket,
                         num_tokens=rows,
                         max_query_len=width,
-                        max_seq_len=self.decode_graph_max_seq_len,
+                        max_seq_len=cap_max_seq,
                         qsl_gpu=self.verify_qsl_gpu[: bucket + 1],
                         qsl_cpu=self.verify_qsl_cpu[: bucket + 1],
                         seq_lens_gpu=self.seq_lens_gpu[:bucket],
@@ -3617,8 +3642,8 @@ class DeepSeekV41StepRunner:
                         self._pp_inter_pre_mix[:rows].copy_(output["pre_mix"])
             capture_stream.synchronize()
             dist.barrier(group=self.exchange_group)
-            self.verify_graphs[bucket] = graph
-            self.verify_graph_aux[bucket] = aux
+            (self.long_verify_graphs if is_long else self.verify_graphs)[bucket] = graph
+            (self.long_verify_graph_aux if is_long else self.verify_graph_aux)[bucket] = aux
 
     def watched_triton_kernels(self) -> list[tuple[str, object]]:
         import vllm.models.deepseek_v41.attention as dsv41_attn
@@ -3824,13 +3849,27 @@ class DeepSeekV41StepRunner:
             if self.verify_buckets and num_seqs <= self.verify_buckets[-1]
             else 0
         )
+        max_spec_seq = int(seq_lens_np.max()) if is_spec_step else 0
+        use_short_verify_graph = (
+            is_spec_step
+            and v_bucket in self.verify_graphs
+            and max_spec_seq <= self.decode_graph_max_seq_len
+        )
+        use_long_verify_graph = (
+            is_spec_step
+            and not use_short_verify_graph
+            and v_bucket in self.long_verify_graphs
+            and max_spec_seq <= self.max_model_len
+        )
+        verify_max_seq = (
+            self.max_model_len if use_long_verify_graph else self.decode_graph_max_seq_len
+        )
         is_uniform_verify = bool(
             total_tokens == num_seqs * width and np.all(q_lens == width)
         )
         is_ragged_verify = (
-            is_spec_step
+            (use_short_verify_graph or use_long_verify_graph)
             and not is_uniform_verify
-            and v_bucket in self.verify_graphs
             and num_sample == total_tokens
             and self._can_use_ragged_verify_graph(
                 q_start_np=q_start_np,
@@ -3840,15 +3879,13 @@ class DeepSeekV41StepRunner:
                 sample_rows_np=sample_rows_np,
                 total_tokens=total_tokens,
                 width=width,
-                max_seq_len=self.decode_graph_max_seq_len,
+                max_seq_len=verify_max_seq,
                 bt_width=self.bt_width,
             )
         )
         use_verify_graph = (
-            is_spec_step
-            and v_bucket in self.verify_graphs
+            (use_short_verify_graph or use_long_verify_graph)
             and num_sample == total_tokens
-            and int(seq_lens_np.max()) <= self.decode_graph_max_seq_len
             and (is_uniform_verify or is_ragged_verify)
         )
         aux_hidden_states: list[torch.Tensor] | None = None
@@ -3857,6 +3894,7 @@ class DeepSeekV41StepRunner:
         pp_send_reqs: list[Any] | None = None
         self._last_verify_bt_sig = None
         self._last_verify_graph_bucket = None
+        self._last_verify_graph_is_long = False
         self._h2d_done_event.synchronize()
 
         self.start_events[parity].record()
@@ -4081,7 +4119,9 @@ class DeepSeekV41StepRunner:
                 and drafter is not None
                 and self.runtime_config.enable_fused_spec_graph
                 and not is_sampling
-                and drafter.has_fused_post_verify_graph(v_bucket)
+                and drafter.has_fused_post_verify_graph(
+                    v_bucket, is_long=use_long_verify_graph
+                )
             ):
                 p_max_draft = (
                     p_min + q_lens.astype(np.int64) + self.num_spec_tokens - 1
@@ -4091,11 +4131,11 @@ class DeepSeekV41StepRunner:
                     bool(np.all(p_min >= 0))
                     and bool(
                         np.all(
-                            p_max < min(max_ctx, self.decode_graph_max_seq_len)
+                            p_max < min(max_ctx, verify_max_seq)
                         )
                     )
                     and bool(
-                        np.all(p_max_draft < self.decode_graph_max_seq_len + self.num_spec_tokens)
+                        np.all(p_max_draft < verify_max_seq + self.num_spec_tokens)
                     )
                     and bool(np.all(c_cur < pt_np.shape[1]))
                     and bool(np.all(pt_np[seq_slots_np, c_cur] < self.num_kv_pages))
@@ -4289,7 +4329,7 @@ class DeepSeekV41StepRunner:
                 if can_fuse_spec:
                     seq_alloc_limit = (c_cur + np.where(phys_nxt > 0, 2, 1)) * 128
                     seq_max_ctx_np = np.minimum(
-                        min(max_ctx, self.decode_graph_max_seq_len), seq_alloc_limit
+                        min(max_ctx, verify_max_seq), seq_alloc_limit
                     ).astype(np.int64)
                     meta_np = drafter.spec_seq_meta_cpu[:v_bucket].numpy()
                     meta_np[:num_seqs, 0] = q_lens.astype(np.int64)
@@ -4302,10 +4342,19 @@ class DeepSeekV41StepRunner:
                         drafter.spec_seq_meta_cpu[:v_bucket], non_blocking=True
                     )
 
+            active_verify_graph = (
+                self.long_verify_graphs[v_bucket]
+                if use_long_verify_graph
+                else self.verify_graphs[v_bucket]
+            )
             if can_fuse_spec and drafter is not None:
                 self._h2d_done_event.record()
-                self.verify_graphs[v_bucket].replay()
-                drafter.post_verify_draft_graphs[v_bucket].replay()
+                active_verify_graph.replay()
+                (
+                    drafter.post_verify_long_draft_graphs
+                    if use_long_verify_graph
+                    else drafter.post_verify_draft_graphs
+                )[v_bucket].replay()
                 active_v_rows = num_seqs * width
                 if self.is_result_rank:
                     self.out_tokens_cpu[parity, :active_v_rows].copy_(
@@ -4354,7 +4403,7 @@ class DeepSeekV41StepRunner:
                     self._pp_recv_intermediate(
                         self._pp_inter_hidden[:rows], self._pp_inter_pre_mix[:rows]
                     )
-                self.verify_graphs[v_bucket].replay()
+                active_verify_graph.replay()
                 if self.pp_size > 1 and self.is_first_pp:
                     assert (
                         self._pp_inter_hidden is not None
@@ -4368,10 +4417,15 @@ class DeepSeekV41StepRunner:
                     sample_slots_out = []
                     num_out = 0
                 else:
-                    raw_aux = self.verify_graph_aux[v_bucket]
+                    raw_aux = (
+                        self.long_verify_graph_aux[v_bucket]
+                        if use_long_verify_graph
+                        else self.verify_graph_aux[v_bucket]
+                    )
                     if is_ragged_verify:
                         real_rows_gpu = self._verify_real_rows_gpu[:total_tokens]
                         self._last_verify_graph_bucket = None
+                        self._last_verify_graph_is_long = False
                         aux_hidden_states = (
                             [a.index_select(0, real_rows_gpu) for a in raw_aux]
                             if raw_aux is not None
@@ -4387,6 +4441,7 @@ class DeepSeekV41StepRunner:
                         )
                     else:
                         self._last_verify_graph_bucket = v_bucket
+                        self._last_verify_graph_is_long = use_long_verify_graph
                         aux_hidden_states = (
                             [a[:total_tokens] for a in raw_aux]
                             if raw_aux is not None
@@ -4543,7 +4598,7 @@ class DeepSeekV41StepRunner:
                 pw_b is None
                 and not use_pp2_prefill
                 and (
-                    (min_q_len > 1 and total_tokens % 256 == 0)
+                    (min_q_len > 1 and max_q_len >= 512)
                     if getattr(self, "dspark_drafter", None) is not None
                     else (max_q_len >= 512)
                 )
@@ -4847,7 +4902,9 @@ class DeepSeekV41StepRunner:
         self.piecewise_outputs.clear()
         self.piecewise_aux_outputs.clear()
         self.verify_graphs.clear()
+        self.long_verify_graphs.clear()
         self.verify_graph_aux.clear()
+        self.long_verify_graph_aux.clear()
         if self.dspark_drafter is not None:
             self.dspark_drafter.close()
         if self.dram_kv_tier is not None:
@@ -4898,7 +4955,9 @@ class DeepSeekV41StepRunner:
         self.piecewise_outputs.clear()
         self.piecewise_aux_outputs.clear()
         self.verify_graphs.clear()
+        self.long_verify_graphs.clear()
         self.verify_graph_aux.clear()
+        self.long_verify_graph_aux.clear()
         if self.dspark_drafter is not None:
             self.dspark_drafter.close()
         if self.dram_kv_tier is not None:
