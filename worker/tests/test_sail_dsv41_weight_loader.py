@@ -23,6 +23,12 @@ from zstep_worker.models._fp8_scale_utils import (
 SAIL_MODEL_PATH = (
     Path(__file__).resolve().parents[1] / "zstep_worker" / "models" / "deepseek_v41_sail.py"
 )
+SAIL_DSPARK_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "zstep_worker"
+    / "models"
+    / "deepseek_v41_sail_dspark.py"
+)
 
 
 class _FakeTensorView:
@@ -178,23 +184,28 @@ def test_slice_fp8_scale_safetensor_block32_and_in_features_32_disambiguation() 
 
 
 def test_sail_runner_source_gates_bf16_act_quant_and_optional_scales() -> None:
-    src = SAIL_MODEL_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(SAIL_MODEL_PATH))
+    sources = [
+        (SAIL_MODEL_PATH, SAIL_MODEL_PATH.read_text(encoding="utf-8")),
+        (SAIL_DSPARK_PATH, SAIL_DSPARK_PATH.read_text(encoding="utf-8")),
+    ]
+    combined_src = "\n".join(src for _, src in sources)
 
     # 1. Both `_run_engram` and `_forward_layers` must gate `inplace_act_quant_ue8m0`
     # when `engram.wkv` or `mtp.0.main_proj` is unquantized BF16 (`*_is_fp8 == False`).
     guarded_conds: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.If):
-            body_src = "\n".join(ast.unparse(stmt) for stmt in node.body)
-            if "inplace_act_quant_ue8m0" in body_src:
-                guarded_conds.append(ast.unparse(node.test))
+    for path, src in sources:
+        tree = ast.parse(src, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.If):
+                body_src = "\n".join(ast.unparse(stmt) for stmt in node.body)
+                if "inplace_act_quant_ue8m0" in body_src:
+                    guarded_conds.append(ast.unparse(node.test))
     assert "eng.wkv_is_fp8" in guarded_conds
     assert "self.dspark_main_proj_is_fp8" in guarded_conds
 
     # 2. Optional `.scale` loader covers both backbone `engram.wkv.scale` and DSpark `mtp.0.main_proj.scale`
-    assert '_add_optional_task(f"{prefix}.engram.wkv.scale", ("full",))' in src
-    assert '_add_optional_task("mtp.0.main_proj.scale", ("full",))' in src
+    assert '_add_optional_task(f"{prefix}.engram.wkv.scale", ("full",))' in combined_src
+    assert '_add_optional_task("mtp.0.main_proj.scale", ("full",))' in combined_src
 
 
 def test_dequant_fp8_float_tensors_and_runner_method_when_torch_available() -> None:

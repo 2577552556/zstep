@@ -27,15 +27,43 @@ import textwrap
 WORKER_PKG = Path(__file__).resolve().parents[1] / "zstep_worker"
 CSRC_DIR = WORKER_PKG / "kernels_sm120" / "csrc"
 
-HOTPATH_MODEL_FILES: tuple[str, ...] = (
-    "models/deepseek_v41.py",
-    "models/deepseek_v41_sail.py",
-    "models/qwen35_moe.py",
+HOTPATH_TOPLEVEL_FILES: tuple[str, ...] = (
     "sampler.py",
     "spec_decode.py",
-    "models/deepseek_v41_dspark.py",
-    "models/qwen35_mtp.py",
 )
+
+# Default-deny: every `models/**/*.py` and `kernels_*/**/*.py` module is scanned
+# automatically unless explicitly listed here with a justification.
+HOTPATH_IGNORED_FILES: frozenset[str] = frozenset()
+
+# Scoped, exact-count `.item()` exemptions for audited non-decode / init / reference
+# functions inside kernel modules. All other hazards (`.cpu()`, `.tolist()`,
+# `dist.broadcast`, and step-method `synchronize`/`barrier`) remain forbidden everywhere,
+# and any new `.item()` call in these files or functions fails immediately.
+HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS: dict[tuple[str, str], int] = {
+    # One-time startup PXB IPC handle exchange on CPU status/ptr tensors.
+    ("kernels_sm120/shm_allreduce.py", "_init_pxb_ipc"): 3,
+    # CPU/PyTorch reference fallback for prefill top-k tie canonicalization.
+    ("kernels_sm120/topk_canon.py", "canonicalize_prefill_topk_torch"): 3,
+    # Non-captured large-prefill (rows >= 512) exact MoE tile-count trim.
+    ("kernels_sail/dsv41_sail_ops.py", "dsv41_moe_tp8_forward"): 1,
+    # Prefill-only candidate block union compaction count readback.
+    ("kernels_sail/dsv41_sail_ops.py", "cand_mask_tile_union_compact"): 1,
+}
+
+
+def discover_hotpath_files(
+    worker_pkg: Path = WORKER_PKG,
+    ignored: frozenset[str] = HOTPATH_IGNORED_FILES,
+) -> tuple[str, ...]:
+    """Discover all guarded hot-path modules (default-deny for models/ and kernels_*/)."""
+    discovered: set[str] = set(HOTPATH_TOPLEVEL_FILES)
+    for pattern in ("models/**/*.py", "kernels_*/**/*.py"):
+        for path in worker_pkg.glob(pattern):
+            rel = path.relative_to(worker_pkg).as_posix()
+            if rel not in ignored:
+                discovered.add(rel)
+    return tuple(sorted(discovered))
 
 STEP_EXECUTION_METHODS: frozenset[str] = frozenset(
     {
@@ -92,45 +120,86 @@ def _is_explicit_int32_expr(node: ast.AST) -> bool:
     return False
 
 
-def scan_hotpath_source(source: str, rel_path: str) -> list[str]:
-    """Scan a model/speculative runner source string for hot-path sync/copy hazards."""
+def scan_hotpath_source(
+    source: str,
+    rel_path: str,
+    allowed_item_counts: dict[tuple[str, str], int] | None = None,
+) -> list[str]:
+    """Scan a model/kernel/speculative runner source string for hot-path sync/copy hazards."""
     tree = ast.parse(source, filename=rel_path)
     violations: list[str] = []
+    allowed_map = (
+        HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS
+        if allowed_item_counts is None
+        else allowed_item_counts
+    )
+    observed_allowed_items: dict[tuple[str, str], list[int]] = {}
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        chain = _attr_chain(node.func)
-        if isinstance(node.func, ast.Attribute) and node.func.attr in {"item", "cpu"}:
-            violations.append(
-                f"{rel_path}:{node.lineno}: forbidden `.{node.func.attr}()` in runner module"
-            )
-        elif isinstance(node.func, ast.Attribute) and node.func.attr == "tolist":
-            expr_src = ast.unparse(node.func.value)
-            if not any(tok in expr_src for tok in ALLOWED_CPU_STAGING_TOLIST_SUBSTRINGS):
+    class _HotpathVisitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self._fn_stack: list[str] = []
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._fn_stack.append(node.name)
+            self.generic_visit(node)
+            self._fn_stack.pop()
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._fn_stack.append(node.name)
+            self.generic_visit(node)
+            self._fn_stack.pop()
+
+        def visit_Call(self, node: ast.Call) -> None:
+            chain = _attr_chain(node.func)
+            enclosing = self._fn_stack[-1] if self._fn_stack else ""
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "item":
+                key = (rel_path, enclosing)
+                if key in allowed_map:
+                    observed_allowed_items.setdefault(key, []).append(node.lineno)
+                else:
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: forbidden `.item()` in guarded module"
+                    )
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "cpu":
                 violations.append(
-                    f"{rel_path}:{node.lineno}: `.tolist()` on non-staging expression `{expr_src}`"
+                    f"{rel_path}:{node.lineno}: forbidden `.cpu()` in guarded module"
                 )
-        elif chain in {"dist.broadcast", "torch.distributed.broadcast"}:
-            violations.append(f"{rel_path}:{node.lineno}: forbidden `{chain}(...)`")
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "tolist":
+                expr_src = ast.unparse(node.func.value)
+                if not any(tok in expr_src for tok in ALLOWED_CPU_STAGING_TOLIST_SUBSTRINGS):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: `.tolist()` on non-staging expression `{expr_src}`"
+                    )
+            elif chain in {"dist.broadcast", "torch.distributed.broadcast"}:
+                violations.append(f"{rel_path}:{node.lineno}: forbidden `{chain}(...)`")
 
-    for fn in ast.walk(tree):
-        if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
-            continue
-        if fn.name not in STEP_EXECUTION_METHODS:
-            continue
-        for sub in ast.walk(fn):
-            if not isinstance(sub, ast.Call):
-                continue
-            chain = _attr_chain(sub.func)
-            if chain in {
+            if any(fn in STEP_EXECUTION_METHODS for fn in self._fn_stack) and chain in {
                 "torch.cuda.synchronize",
                 "dist.barrier",
                 "torch.distributed.barrier",
             }:
                 violations.append(
-                    f"{rel_path}:{sub.lineno}: forbidden `{chain}()` inside `{fn.name}`"
+                    f"{rel_path}:{node.lineno}: forbidden `{chain}()` inside `{enclosing}`"
                 )
+
+            self.generic_visit(node)
+
+    _HotpathVisitor().visit(tree)
+
+    for (path_key, fn_name), expected_count in sorted(allowed_map.items()):
+        if path_key != rel_path:
+            continue
+        lines = observed_allowed_items.get((path_key, fn_name), [])
+        if len(lines) > expected_count:
+            violations.append(
+                f"{rel_path}: `{fn_name}` has {len(lines)} `.item()` calls (lines {lines}), "
+                f"exceeding audited budget {expected_count}"
+            )
+        elif len(lines) < expected_count:
+            violations.append(
+                f"{rel_path}: `{fn_name}` has {len(lines)} `.item()` calls, "
+                f"below audited budget {expected_count} — tighten HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS"
+            )
 
     return violations
 
@@ -227,8 +296,20 @@ def scan_direct_zstep_environ_reads(source: str, rel_path: str) -> list[str]:
 
 
 def test_hotpath_runner_modules_have_zero_sync_or_host_copy_hazards() -> None:
+    hotpath_files = discover_hotpath_files()
+    assert "models/deepseek_v41.py" in hotpath_files
+    assert "models/deepseek_v41_sail.py" in hotpath_files
+    assert "kernels_sail/dsv41_sail_ops.py" in hotpath_files
+    assert "kernels_sm120/b12x_dsv41.py" in hotpath_files
+
+    discovered_set = set(hotpath_files)
+    stale_exemptions = [
+        key for key in HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS if key[0] not in discovered_set
+    ]
+    assert stale_exemptions == [], f"Stale .item() exemptions: {stale_exemptions}"
+
     violations: list[str] = []
-    for rel in HOTPATH_MODEL_FILES:
+    for rel in hotpath_files:
         path = WORKER_PKG / rel
         assert path.is_file(), f"Missing guarded hot-path module: {path}"
         violations.extend(scan_hotpath_source(path.read_text(encoding="utf-8"), rel))
@@ -262,6 +343,52 @@ def launch(self, plan, header):
     assert any(".tolist()" in h for h in hp_hits)
     assert any("dist.broadcast" in h for h in hp_hits)
     assert any("torch.cuda.synchronize()" in h for h in hp_hits)
+
+    # Scoped `.item()` budget: exact count passes, extra call fails, stale budget fails.
+    budgeted_src = """
+def init_helper(t):
+    return int(t.item())
+"""
+    assert (
+        scan_hotpath_source(
+            budgeted_src,
+            "kernels_sm120/synthetic.py",
+            allowed_item_counts={("kernels_sm120/synthetic.py", "init_helper"): 1},
+        )
+        == []
+    )
+    over_budget_src = """
+def init_helper(t):
+    return int(t.item()) + int(t.item())
+"""
+    over_hits = scan_hotpath_source(
+        over_budget_src,
+        "kernels_sm120/synthetic.py",
+        allowed_item_counts={("kernels_sm120/synthetic.py", "init_helper"): 1},
+    )
+    assert any("exceeding audited budget" in h for h in over_hits)
+    stale_hits = scan_hotpath_source(
+        "def init_helper(t):\n    return 0\n",
+        "kernels_sm120/synthetic.py",
+        allowed_item_counts={("kernels_sm120/synthetic.py", "init_helper"): 1},
+    )
+    assert any("below audited budget" in h for h in stale_hits)
+
+    # Default-deny discovery automatically captures new models/ and kernels_*/ files.
+    with tempfile.TemporaryDirectory(prefix="zstep_ast_disc_") as tmp:
+        root = Path(tmp)
+        (root / "models").mkdir()
+        (root / "kernels_newarch").mkdir()
+        (root / "models" / "brand_new_model.py").write_text("x = 1\n", encoding="utf-8")
+        (root / "kernels_newarch" / "ops.py").write_text("x = 1\n", encoding="utf-8")
+        discovered = discover_hotpath_files(root, ignored=frozenset())
+        assert "models/brand_new_model.py" in discovered
+        assert "kernels_newarch/ops.py" in discovered
+        ignored_res = discover_hotpath_files(
+            root, ignored=frozenset({"models/brand_new_model.py"})
+        )
+        assert "models/brand_new_model.py" not in ignored_res
+        assert "kernels_newarch/ops.py" in ignored_res
 
     bad_tensor = """
 y = torch.where(mask, x, 0.0, out=0)

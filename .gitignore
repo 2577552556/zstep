@@ -31,3 +31,7 @@ venv/
 .idea/
 .vscode/
 .ci_linux.env
+
+# Local lockfiles & benchmark asset archives
+/worker/uv.lock
+/docs/assets/

@@ -112,6 +112,14 @@ run_ci_steps() {
   .venv/bin/ruff check worker/
 
   echo "--- pytest CPU/SHM/AST suites"
+  # Note: `worker[test]` on the CPU-only Linux CI host does not install PyTorch or
+  # require GPUs. The ignored suites below MUST be run in the PyTorch/GPU container
+  # (e.g. SM120 8-GPU / SAIL runtime) whenever touching CUDA driver/runahead,
+  # DRAM KV tiering, canonical Top-K (`topk_canon`), or phase0/2/3 kernels:
+  #   - worker/tests/phase0, phase2, phase3: multi-GPU / CUDA kernel & parity suites
+  #   - test_cuda_driver_and_runahead.py: imports `torch` (CudaDriverGuard & runahead)
+  #   - test_dram_kv_tier.py: imports `torch` (HostDramKvTier & sm_h2d)
+  #   - test_topk_canon.py: imports `torch` (deterministic Top-K tie canonicalization)
   .venv/bin/pytest -q \
     worker/tests \
     --ignore=worker/tests/phase0 \
