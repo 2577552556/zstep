@@ -2589,7 +2589,7 @@ class DeepSeekV41SailStepRunner:
         if self.moe_prefill_backend in ("dequant_acblas", "dequant_acblas_exact"):
             tile_bm_cap = 128 if self.moe_prefill_backend == "dequant_acblas_exact" else 64
             self.moe_deq_w_buf: torch.Tensor | None = torch.zeros(
-                (64, 2 * self.inter_per_rank, self.hidden_size),
+                (128, 2 * self.inter_per_rank, self.hidden_size),
                 dtype=torch.bfloat16,
                 device=dev,
             )

@@ -1119,10 +1119,11 @@ __global__ void indexer_candidate_blocks_kernel(
     int topk_blocks,
     int mask_words) {
     __shared__ uint32_t s_blk_u32[8192];
-    __shared__ int s_hist[4][256];
+    __shared__ int s_hist[2048];
     __shared__ int s_warp_cnt[16];
     __shared__ int s_warp_off[16];
     __shared__ int s_chosen_bin;
+    __shared__ int s_chosen_cnt;
     __shared__ int s_rem_after;
     __shared__ int s_chunk_eq_total;
 
@@ -1130,7 +1131,6 @@ __global__ void indexer_candidate_blocks_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int hist_bank = warp & 3;
 
     uint32_t* row_mask = cand_blk_mask_u32 + row * mask_words;
     for (int w = tid; w < mask_words; w += 512) {
@@ -1147,19 +1147,49 @@ __global__ void indexer_candidate_blocks_kernel(
     const float* row_sc = scores_red + row * eff_max_c;
     const uint32_t valid_min_u = float_to_sortable_u32(-1.0e29f);
 
-    for (int b = tid; b < active_blks; b += 512) {
-        float bmax;
-        if (b == last_blk) {
-            bmax = 1.0e30f;
-        } else {
-            bmax = -1.0e30f;
-            const int c_lo = b * block_size;
-            const int c_hi = min(active_n, c_lo + block_size);
-            for (int c = c_lo; c < c_hi; ++c) {
-                bmax = fmaxf(bmax, row_sc[c]);
+    // Gen-7: Coalesced float4 block-max for block_size==8 + 11-bit early-exit exact radix!
+    if (block_size == 8) {
+        const int full_blks = active_n >> 3;
+        // 2 threads per 8-float block: 256 blocks per 512-thread sweep, 100% coalesced float4 loads!
+        for (int b_base = 0; b_base < full_blks; b_base += 256) {
+            const int blk = b_base + (tid >> 1);
+            const int half = tid & 1;
+            float m4 = -1.0e30f;
+            if (blk < full_blks) {
+                const float4 v = reinterpret_cast<const float4*>(row_sc)[blk * 2 + half];
+                m4 = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+            }
+            const float m8 = fmaxf(m4, __shfl_xor_sync(0xFFFFFFFFU, m4, 1));
+            if (half == 0 && blk < full_blks) {
+                const float bmax = (blk == last_blk) ? 1.0e30f : m8;
+                s_blk_u32[blk] = float_to_sortable_u32(bmax);
             }
         }
-        s_blk_u32[b] = float_to_sortable_u32(bmax);
+        if (tid == 0 && active_blks > full_blks) {
+            const int blk = full_blks;
+            float bmax = (blk == last_blk) ? 1.0e30f : -1.0e30f;
+            if (blk != last_blk) {
+                for (int c = blk * 8; c < active_n; ++c) {
+                    bmax = fmaxf(bmax, row_sc[c]);
+                }
+            }
+            s_blk_u32[blk] = float_to_sortable_u32(bmax);
+        }
+    } else {
+        for (int b = tid; b < active_blks; b += 512) {
+            float bmax;
+            if (b == last_blk) {
+                bmax = 1.0e30f;
+            } else {
+                bmax = -1.0e30f;
+                const int c_lo = b * block_size;
+                const int c_hi = min(active_n, c_lo + block_size);
+                for (int c = c_lo; c < c_hi; ++c) {
+                    bmax = fmaxf(bmax, row_sc[c]);
+                }
+            }
+            s_blk_u32[b] = float_to_sortable_u32(bmax);
+        }
     }
     __syncthreads();
 
@@ -1180,11 +1210,18 @@ __global__ void indexer_candidate_blocks_kernel(
 
     uint32_t prefix = 0U;
     int rem = topk_blocks;
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - 8 * pass;
-        const uint32_t prefix_mask = (pass == 0) ? 0U : (~0U << (shift + 8));
-        for (int i = tid; i < 4 * 256; i += 512) {
-            s_hist[i >> 8][i & 255] = 0;
+    const int shifts[3] = {21, 10, 0};
+    const int nbins_arr[3] = {2048, 2048, 1024};
+    const uint32_t bmasks[3] = {0x7FFU, 0x7FFU, 0x3FFU};
+    const uint32_t pmasks[3] = {0U, ~0U << 21, ~0U << 10};
+
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = shifts[pass];
+        const int nbins = nbins_arr[pass];
+        const uint32_t bmask = bmasks[pass];
+        const uint32_t prefix_mask = pmasks[pass];
+        for (int i = tid; i < nbins; i += 512) {
+            s_hist[i] = 0;
         }
         __syncthreads();
 
@@ -1193,42 +1230,43 @@ __global__ void indexer_candidate_blocks_kernel(
             const bool in_bounds = b < active_blks;
             const uint32_t u = in_bounds ? s_blk_u32[b] : 0U;
             const bool active = in_bounds && ((u & prefix_mask) == prefix);
-            const int bin = static_cast<int>((u >> shift) & 0xFFU);
+            const int bin = static_cast<int>((u >> shift) & bmask);
             const int b0 = __shfl_sync(0xFFFFFFFFU, bin, 0);
             const uint32_t same = __ballot_sync(0xFFFFFFFFU, active && (bin == b0));
             if (same == 0xFFFFFFFFU) {
                 if (lane == 0) {
-                    atomicAdd(&s_hist[hist_bank][b0], 32);
+                    atomicAdd(&s_hist[b0], 32);
                 }
             } else if (active) {
-                atomicAdd(&s_hist[hist_bank][bin], 1);
+                atomicAdd(&s_hist[bin], 1);
             }
-        }
-        __syncthreads();
-
-        if (tid < 256) {
-            s_hist[0][tid] += s_hist[1][tid] + s_hist[2][tid] + s_hist[3][tid];
         }
         __syncthreads();
 
         if (tid == 0) {
             int acc = 0;
             int chosen = 0;
-            for (int bin = 255; bin >= 0; --bin) {
-                const int cnt = s_hist[0][bin];
+            int chosen_cnt = 0;
+            for (int bin = nbins - 1; bin >= 0; --bin) {
+                const int cnt = s_hist[bin];
                 if (acc + cnt >= rem) {
                     chosen = bin;
+                    chosen_cnt = cnt;
                     break;
                 }
                 acc += cnt;
             }
             s_chosen_bin = chosen;
+            s_chosen_cnt = chosen_cnt;
             s_rem_after = rem - acc;
         }
         __syncthreads();
 
         prefix |= (static_cast<uint32_t>(s_chosen_bin) << shift);
         rem = s_rem_after;
+        if (s_chosen_cnt <= rem) {
+            break;
+        }
     }
 
     const uint32_t thresh_u = prefix;
