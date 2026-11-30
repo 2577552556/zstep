@@ -14,6 +14,14 @@
   - Dispatched over `rsync + ssh` to an intranet Linux host: configure
     `~/.config/zstep/ci_linux.env` or repo-local `.ci_linux.env` (gitignored),
     or pass `--host <user@intranet-linux>`.
+- **CI vs GPU test coverage boundary**: `./scripts/ci_linux.sh` runs in a
+  lightweight CPU-only `.venv` (`worker[test]`, no PyTorch/CUDA) and therefore
+  explicitly skips `worker/tests/phase{0,2,3}` plus the 3 PyTorch-dependent unit
+  suites (`test_cuda_driver_and_runahead.py`, `test_dram_kv_tier.py`,
+  `test_topk_canon.py`). Passing `./scripts/ci_linux.sh` does **not** verify
+  those suites; run them in the PyTorch/GPU runtime container (e.g. SM120 8-GPU
+  or SAIL host) whenever touching CUDA driver/runahead, DRAM KV tiering,
+  canonical Top-K, or GPU kernels.
 - Never hardcode or commit private host IPs, SSH ports, usernames, or private
   host filesystem paths into tracked files, benchmark archives, commit messages,
   or PR descriptions.
