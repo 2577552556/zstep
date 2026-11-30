@@ -1349,13 +1349,12 @@ fn assistant_message(
     } else {
         (visible, Vec::new())
     };
-    let finish_reason = if !calls.is_empty()
-        && !matches!(finish_reason, "length" | "cancelled" | "failed")
-    {
-        "tool_calls".to_owned()
-    } else {
-        finish_reason.to_owned()
-    };
+    let finish_reason =
+        if !calls.is_empty() && !matches!(finish_reason, "length" | "cancelled" | "failed") {
+            "tool_calls".to_owned()
+        } else {
+            finish_reason.to_owned()
+        };
     let content_val = if !calls.is_empty() && content_text.trim().is_empty() {
         Value::Null
     } else {

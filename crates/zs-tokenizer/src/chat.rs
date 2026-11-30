@@ -702,8 +702,7 @@ mod tests {
 
     #[test]
     fn thinking_completion_splits_on_close_tag() {
-        let (reasoning, content) =
-            split_reasoning_content("step one\n</think>\nfour", true);
+        let (reasoning, content) = split_reasoning_content("step one\n</think>\nfour", true);
         assert_eq!(reasoning.as_deref(), Some("step one"));
         assert_eq!(content, "four");
         let (reasoning, content) = split_reasoning_content("<think>\nstep\n</think>\nok", true);
