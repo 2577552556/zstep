@@ -730,10 +730,10 @@ mod tests {
         let prompt = render_chat(&messages, &opts).expect("render dsml tools");
         assert!(prompt.contains("<｜System｜>## Tools"));
         assert!(prompt.contains("get_weather"));
-        assert!(prompt.contains("<｜DSML｜function_calls>"));
-        assert!(prompt.contains("<｜DSML｜invoke name=\"get_weather\">"));
-        assert!(prompt.contains("string=\"true\">Paris</｜DSML｜parameter>"));
-        assert!(prompt.contains("string=\"false\">2</｜DSML｜parameter>"));
+        assert!(prompt.contains("<｜DSML｜ calls>"));
+        assert!(prompt.contains("<｜DSML｜ invoke name=\"get_weather\">"));
+        assert!(prompt.contains("string=\"true\">Paris</｜DSML｜ parameter>"));
+        assert!(prompt.contains("string=\"false\">2</｜DSML｜ parameter>"));
         assert!(
             prompt.contains(
                 "<function_results>\n<result>{\"temp\":20}</result>\n</function_results>"
