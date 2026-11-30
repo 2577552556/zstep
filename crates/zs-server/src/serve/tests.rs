@@ -656,7 +656,12 @@ async fn unsupported_unknown_and_malformed_requests_return_400_json() {
         chat_body("hi", false, r#","frequency_penalty":2.1"#),
         chat_body("hi", false, r#","max_tokens":0"#),
         chat_body("hi", false, r#","n":2"#),
-        chat_body("hi", false, r#","tools":[]"#),
+        chat_body("hi", false, r#","tool_choice":"required""#),
+        chat_body(
+            "hi",
+            false,
+            r#","tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":{"type":"function","function":{"name":"missing"}}"#,
+        ),
         chat_body("hi", false, r#","top_logprobs":2"#),
         chat_body("hi", false, r#","logprobs":true,"top_logprobs":6"#),
         chat_body("hi", false, r#","logit_bias":{"1":5}"#),
@@ -1628,4 +1633,173 @@ fn serve_cli_parses_prefill_scheduling_policy_flags() {
     assert!(dram_without_apc.contains("--enable-prefix-caching"));
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_calling_non_streaming_and_streaming_deepseek_dsml() {
+    const DSML_TOKENIZER: &str = r#"{
+      "version": "1.0",
+      "truncation": null,
+      "padding": null,
+      "added_tokens": [
+        {"id": 10, "content": "<｜begin▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 11, "content": "<｜end▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 12, "content": "<｜System｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 13, "content": "<｜User｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 14, "content": "<｜Assistant｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+      ],
+      "normalizer": null,
+      "pre_tokenizer": {"type": "Whitespace"},
+      "post_processor": null,
+      "decoder": null,
+      "model": {
+        "type": "WordLevel",
+        "vocab": {
+          "[UNK]": 0, "hi": 1,
+          "<｜DSML｜function_calls>": 2,
+          "<｜DSML｜invoke": 3,
+          "name=\"get_weather\">": 4,
+          "<｜DSML｜parameter": 5,
+          "name=\"city\"": 6,
+          "string=\"true\">Paris</｜DSML｜parameter>": 7,
+          "</｜DSML｜invoke>": 8,
+          "</｜DSML｜function_calls>": 9,
+          "<｜begin▁of▁sentence｜>": 10, "<｜end▁of▁sentence｜>": 11,
+          "<｜System｜>": 12, "<｜User｜>": 13, "<｜Assistant｜>": 14
+        },
+        "unk_token": "[UNK]"
+      }
+    }"#;
+
+    let dir = TempModelDir(
+        std::env::temp_dir().join(format!("zstep_serve_dsml_tok_{}", std::process::id(),)),
+    );
+    std::fs::create_dir_all(&dir.0).expect("temp dir");
+    std::fs::write(dir.0.join("tokenizer.json"), DSML_TOKENIZER).expect("write tokenizer");
+    let tok = Tokenizer::from_model_dir(&dir.0).expect("load dsml tokenizer");
+
+    let script = zs_scheduler::MockScript {
+        tokens: vec![2, 3, 4, 5, 6, 7, 8, 9],
+        finish: LoopFinishReason::StopToken,
+        ..zs_scheduler::MockScript::default()
+    };
+    let handle = zs_scheduler::spawn_mock(script);
+    handle.set_state(EngineState::Ready);
+    let state = Arc::new(AppState {
+        phase: handle.state_arc(),
+        handle: Mutex::new(Some(handle.clone())),
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        api_key: None,
+        allow_remote_metrics: true,
+        tokenizer: tok,
+        served_model_name: "zstep-test".to_owned(),
+        tokenizer_mode: "auto".to_owned(),
+        enable_prefix_caching: false,
+        speculative_enabled: false,
+        max_model_len: 4096,
+        page_block_tokens: 16,
+        max_pages_per_seq: 256,
+        num_kv_pages: 4096,
+        created_at: 0,
+        started: Instant::now(),
+        request_counter: AtomicU64::new(0),
+    });
+    let address = spawn_server(state).await;
+
+    let tools_extra = r#","tools":[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"tool_choice":"auto","parallel_tool_calls":true"#;
+
+    // 1. Non-streaming tool call response
+    let non_stream_body = chat_body("hi", false, tools_extra);
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&non_stream_body),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "response={body}");
+    let parsed: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    assert!(parsed["choices"][0]["message"]["content"].is_null());
+    let tc = &parsed["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(tc["type"], "function");
+    assert_eq!(tc["function"]["name"], "get_weather");
+    let args: Value =
+        serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).expect("args json");
+    assert_eq!(args["city"], "Paris");
+
+    // 2. Streaming SSE tool call response
+    let stream_body = chat_body("hi", true, tools_extra);
+    let (status, _, sse) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&stream_body),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "sse={sse}");
+    assert!(
+        !sse.contains("DSML"),
+        "raw DSML markup must not leak into SSE stream: {sse}"
+    );
+    assert!(
+        sse.contains("\"tool_calls\""),
+        "missing tool_calls delta: {sse}"
+    );
+    assert!(
+        sse.contains("\"get_weather\""),
+        "missing function name: {sse}"
+    );
+    assert!(
+        sse.contains("\"finish_reason\":\"tool_calls\""),
+        "missing finish_reason=tool_calls: {sse}"
+    );
+    assert!(sse.contains("data: [DONE]"));
+
+    // 3. Multi-turn request containing assistant.tool_calls + role=tool result
+    let multiturn_body = serde_json::json!({
+        "model": "zstep-test",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_abc",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_abc", "content": "{\"temp\": 20}"}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {"name": "get_weather", "parameters": {"type": "object"}}
+        }],
+        "tool_choice": "none"
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&multiturn_body),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "multiturn response={body}");
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
 }

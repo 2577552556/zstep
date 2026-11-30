@@ -10,6 +10,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::tools::{
+    DSML_FUNCTION_RESULTS_END, DSML_FUNCTION_RESULTS_START, ResolvedToolChoice, ToolChoice,
+    ToolDefinition, render_chatml_tool_calls, render_chatml_tools_prompt,
+    render_deepseek_tool_calls, render_deepseek_tools_prompt, validate_tools_and_choice,
+};
 use crate::{
     ASSISTANT_TOKEN, BOS_TOKEN, EOS_TOKEN, LATEST_REMINDER_TOKEN, Result, SYSTEM_TOKEN,
     THINK_END_TOKEN, THINK_START_TOKEN, TokenizerError, USER_TOKEN,
@@ -148,13 +153,22 @@ impl ChatMessage {
     fn validate_supported(&self) -> Result<()> {
         if self.tools.is_some() {
             return Err(TokenizerError::Unsupported(
-                "tools are not supported by zstep online serving (P0)".to_owned(),
+                "per-message `tools` is not supported; pass top-level `tools` instead".to_owned(),
             ));
         }
-        if self.tool_calls.is_some() || self.tool_call_id.is_some() || self.function_call.is_some()
-        {
+        if self.function_call.is_some() {
             return Err(TokenizerError::Unsupported(
-                "tool_calls rendering is not supported by zstep online serving (P0)".to_owned(),
+                "legacy `function_call` is not supported; use `tool_calls` instead".to_owned(),
+            ));
+        }
+        if self.tool_calls.is_some() && self.role != "assistant" {
+            return Err(TokenizerError::Invalid(
+                "`tool_calls` is only valid on `assistant` messages".to_owned(),
+            ));
+        }
+        if self.tool_call_id.is_some() && self.role != "tool" {
+            return Err(TokenizerError::Invalid(
+                "`tool_call_id` is only valid on `tool` messages".to_owned(),
             ));
         }
         if self.response_format.is_some() {
@@ -187,6 +201,12 @@ pub struct ChatTemplateOptions {
     pub reasoning_effort: Option<String>,
     pub drop_thinking: bool,
     pub add_bos: bool,
+    /// Optional OpenAI function tool definitions for the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolDefinition>>,
+    /// Optional OpenAI `tool_choice` directive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
 }
 
 impl Default for ChatTemplateOptions {
@@ -197,6 +217,8 @@ impl Default for ChatTemplateOptions {
             reasoning_effort: None,
             drop_thinking: true,
             add_bos: true,
+            tools: None,
+            tool_choice: None,
         }
     }
 }
@@ -280,7 +302,7 @@ fn drop_thinking_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
         .filter_map(|(index, message)| {
             let keep_role = matches!(
                 message.role.as_str(),
-                "user" | "system" | "latest_reminder" | "direct_search_results"
+                "user" | "system" | "tool" | "latest_reminder" | "direct_search_results"
             );
             let after_last_user = last_user_index.is_some_and(|last| index >= last);
             if keep_role || after_last_user {
@@ -300,6 +322,7 @@ fn render_deepseek_message(
     index: usize,
     messages: &[ChatMessage],
     options: &ChatTemplateOptions,
+    tools_prompt: &str,
 ) -> Result<String> {
     let message = &messages[index];
     let last_user_index = find_last_user_index(messages);
@@ -309,9 +332,10 @@ fn render_deepseek_message(
         options.thinking_mode,
         options.reasoning_effort.as_deref(),
     )?;
+    let inject_tools = index == 0 && !tools_prompt.is_empty();
 
     let mut prompt = String::new();
-    if index == 0 && (!effort_prompt.is_empty() || message.role == "system") {
+    if index == 0 && (!effort_prompt.is_empty() || inject_tools || message.role == "system") {
         prompt.push_str(SYSTEM_TOKEN);
     }
     prompt.push_str(&effort_prompt);
@@ -323,21 +347,48 @@ fn render_deepseek_message(
                 prompt.push_str(SYSTEM_TOKEN);
             }
             prompt.push_str(&content);
+            if inject_tools {
+                if !content.is_empty() {
+                    prompt.push_str("\n\n");
+                }
+                prompt.push_str(tools_prompt);
+            }
         }
         "user" => {
+            if inject_tools {
+                prompt.push_str(tools_prompt);
+            }
             prompt.push_str(USER_TOKEN);
             prompt.push_str(&content);
         }
         "latest_reminder" => {
+            if inject_tools {
+                prompt.push_str(tools_prompt);
+            }
             prompt.push_str(LATEST_REMINDER_TOKEN);
             prompt.push_str(&content);
         }
         "tool" => {
-            return Err(TokenizerError::Unsupported(
-                "role=tool messages must be merged into user content before encoding".to_owned(),
-            ));
+            if inject_tools {
+                prompt.push_str(tools_prompt);
+            }
+            let prev_is_tool = index > 0 && messages[index - 1].role == "tool";
+            let next_is_tool = index + 1 < messages.len() && messages[index + 1].role == "tool";
+            if !prev_is_tool {
+                prompt.push_str(DSML_FUNCTION_RESULTS_START);
+                prompt.push('\n');
+            }
+            prompt.push_str("<result>");
+            prompt.push_str(&content);
+            prompt.push_str("</result>\n");
+            if !next_is_tool {
+                prompt.push_str(DSML_FUNCTION_RESULTS_END);
+            }
         }
         "assistant" => {
+            if inject_tools {
+                prompt.push_str(tools_prompt);
+            }
             let thinking_part = if thinking && (last_user_index.is_some_and(|last| index > last)) {
                 format!(
                     "{}{}",
@@ -349,6 +400,15 @@ fn render_deepseek_message(
             };
             prompt.push_str(&thinking_part);
             prompt.push_str(&content);
+            if let Some(raw_calls) = &message.tool_calls {
+                let dsml = render_deepseek_tool_calls(raw_calls)?;
+                if !dsml.is_empty() {
+                    if !content.is_empty() {
+                        prompt.push('\n');
+                    }
+                    prompt.push_str(&dsml);
+                }
+            }
             if !message.wo_eos {
                 prompt.push_str(EOS_TOKEN);
             }
@@ -362,7 +422,9 @@ fn render_deepseek_message(
         return Ok(prompt);
     }
 
-    if message.role == "user" || (message.role == "system" && index > 0) {
+    let is_last_in_tool_run = message.role == "tool"
+        && !(index + 1 < messages.len() && messages[index + 1].role == "tool");
+    if message.role == "user" || (message.role == "system" && index > 0) || is_last_in_tool_run {
         prompt.push_str(ASSISTANT_TOKEN);
         let last_user = last_user_index.unwrap_or(usize::MAX);
         if thinking && (!options.drop_thinking || index >= last_user) {
@@ -374,20 +436,44 @@ fn render_deepseek_message(
     Ok(prompt)
 }
 
-fn render_chatml(messages: &[ChatMessage], options: &ChatTemplateOptions) -> Result<String> {
+fn render_chatml(
+    messages: &[ChatMessage],
+    options: &ChatTemplateOptions,
+    tools_prompt: &str,
+) -> Result<String> {
     if let Some(effort) = options.reasoning_effort.as_deref() {
         let _ = reasoning_budget(Some(effort))?;
     }
     let mut prompt = String::new();
-    for (index, message) in messages.iter().enumerate() {
+    let has_leading_system = messages.first().is_some_and(|m| m.role == "system");
+    if !tools_prompt.is_empty() && !has_leading_system {
+        prompt.push_str("<|im_start|>system\n");
+        prompt.push_str(tools_prompt);
+        prompt.push_str("<|im_end|>\n");
+    }
+
+    let mut index = 0usize;
+    while index < messages.len() {
+        let message = &messages[index];
         let content = message.resolved_content()?;
         match message.role.as_str() {
-            "system" | "user" => {
-                prompt.push_str("<|im_start|>");
-                prompt.push_str(&message.role);
-                prompt.push('\n');
+            "system" => {
+                prompt.push_str("<|im_start|>system\n");
+                prompt.push_str(&content);
+                if index == 0 && !tools_prompt.is_empty() {
+                    if !content.is_empty() {
+                        prompt.push_str("\n\n");
+                    }
+                    prompt.push_str(tools_prompt);
+                }
+                prompt.push_str("<|im_end|>\n");
+                index += 1;
+            }
+            "user" => {
+                prompt.push_str("<|im_start|>user\n");
                 prompt.push_str(&content);
                 prompt.push_str("<|im_end|>\n");
+                index += 1;
             }
             "assistant" => {
                 prompt.push_str("<|im_start|>assistant\n");
@@ -399,15 +485,36 @@ fn render_chatml(messages: &[ChatMessage], options: &ChatTemplateOptions) -> Res
                     prompt.push_str("\n</think>\n\n");
                 }
                 prompt.push_str(&content);
+                if let Some(raw_calls) = &message.tool_calls {
+                    let rendered_calls = render_chatml_tool_calls(raw_calls)?;
+                    if !rendered_calls.is_empty() {
+                        if !content.is_empty() {
+                            prompt.push('\n');
+                        }
+                        prompt.push_str(&rendered_calls);
+                    }
+                }
                 let is_last = index + 1 == messages.len();
                 if !(is_last && message.wo_eos) {
                     prompt.push_str("<|im_end|>\n");
                 }
+                index += 1;
             }
             "tool" => {
-                return Err(TokenizerError::Unsupported(
-                    "role=tool messages are not supported by zstep online serving (P0)".to_owned(),
-                ));
+                prompt.push_str("<|im_start|>user\n");
+                let mut first = true;
+                while index < messages.len() && messages[index].role == "tool" {
+                    let tool_content = messages[index].resolved_content()?;
+                    if !first {
+                        prompt.push('\n');
+                    }
+                    first = false;
+                    prompt.push_str("<tool_response>\n");
+                    prompt.push_str(&tool_content);
+                    prompt.push_str("\n</tool_response>");
+                    index += 1;
+                }
+                prompt.push_str("<|im_end|>\n");
             }
             other => {
                 return Err(TokenizerError::Invalid(format!("unknown role `{other}`")));
@@ -436,10 +543,24 @@ pub fn render_chat(messages: &[ChatMessage], options: &ChatTemplateOptions) -> R
     for message in messages {
         message.validate_supported()?;
     }
+    let resolved_choice =
+        validate_tools_and_choice(options.tools.as_deref(), options.tool_choice.as_ref())?;
+    let tools_slice = options.tools.as_deref().unwrap_or(&[]);
 
     if options.format == ChatTemplateFormat::ChatMl {
-        return render_chatml(messages, options);
+        let tools_prompt = if matches!(resolved_choice, ResolvedToolChoice::None) {
+            String::new()
+        } else {
+            render_chatml_tools_prompt(tools_slice, &resolved_choice)
+        };
+        return render_chatml(messages, options, &tools_prompt);
     }
+
+    let tools_prompt = if matches!(resolved_choice, ResolvedToolChoice::None) {
+        String::new()
+    } else {
+        render_deepseek_tools_prompt(tools_slice, &resolved_choice)
+    };
 
     let effective = if options.thinking_mode == ThinkingMode::Thinking && options.drop_thinking {
         drop_thinking_messages(messages)
@@ -457,7 +578,12 @@ pub fn render_chat(messages: &[ChatMessage], options: &ChatTemplateOptions) -> R
         prompt.push_str(BOS_TOKEN);
     }
     for index in 0..effective.len() {
-        prompt.push_str(&render_deepseek_message(index, &effective, options)?);
+        prompt.push_str(&render_deepseek_message(
+            index,
+            &effective,
+            options,
+            &tools_prompt,
+        )?);
     }
     Ok(prompt)
 }
@@ -568,5 +694,64 @@ mod tests {
             kept.contains("current-thoughts</think>"),
             "current-turn reasoning must render"
         );
+    }
+
+    #[test]
+    fn deepseek_tools_and_multiturn_tool_results_render_dsml() {
+        let tool: crate::ToolDefinition = serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get city weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }))
+        .expect("tool");
+
+        let mut assistant_call = ChatMessage::assistant("");
+        assistant_call.tool_calls = Some(serde_json::json!([{
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\",\"days\":2}"}
+        }]));
+        let mut tool_result = ChatMessage {
+            role: "tool".to_owned(),
+            content: Some(MessageContent::Text("{\"temp\":20}".to_owned())),
+            tool_call_id: Some("call_1".to_owned()),
+            ..ChatMessage::default()
+        };
+        let messages = vec![
+            ChatMessage::user("weather in Paris?"),
+            assistant_call,
+            tool_result.clone(),
+        ];
+        let mut opts = ChatTemplateOptions::chat();
+        opts.tools = Some(vec![tool.clone()]);
+        let prompt = render_chat(&messages, &opts).expect("render dsml tools");
+        assert!(prompt.contains("<｜System｜>## Tools"));
+        assert!(prompt.contains("get_weather"));
+        assert!(prompt.contains("<｜DSML｜function_calls>"));
+        assert!(prompt.contains("<｜DSML｜invoke name=\"get_weather\">"));
+        assert!(prompt.contains("string=\"true\">Paris</｜DSML｜parameter>"));
+        assert!(prompt.contains("string=\"false\">2</｜DSML｜parameter>"));
+        assert!(
+            prompt.contains(
+                "<function_results>\n<result>{\"temp\":20}</result>\n</function_results>"
+            )
+        );
+        assert!(prompt.ends_with("<｜Assistant｜></think>"));
+
+        // ChatML rendering with tools + tool response
+        let mut chatml_opts = ChatTemplateOptions::for_format(ChatTemplateFormat::ChatMl);
+        chatml_opts.tools = Some(vec![tool]);
+        tool_result.content = Some(MessageContent::Text("{\"temp\":20}".to_owned()));
+        let chatml = render_chat(&messages, &chatml_opts).expect("render chatml tools");
+        assert!(chatml.contains("<|im_start|>system\n# Tools"));
+        assert!(chatml.contains("<tools>\n"));
+        assert!(chatml.contains("<tool_call>\n"));
+        assert!(chatml.contains(
+            "<|im_start|>user\n<tool_response>\n{\"temp\":20}\n</tool_response><|im_end|>\n"
+        ));
+        assert!(chatml.ends_with("<|im_start|>assistant\n"));
     }
 }
